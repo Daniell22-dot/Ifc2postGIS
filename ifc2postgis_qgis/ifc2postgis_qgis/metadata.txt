@@ -2,6 +2,7 @@
 name=ifc2postgis
 qgisMinimumVersion=3.0
 qgisMaximumVersion=3.99
+plugin_dependencies=qpip
 description=Turn an IFC building model into PostGIS layers you can query, style and analyse in QGIS.
     Choose an IFC file, enter a PostGIS connection URL, pick a schema and CRS (or local coordinates), then click Convert IFC.
     Sites, buildings, storeys and spaces are added to the current project as separate layers.
