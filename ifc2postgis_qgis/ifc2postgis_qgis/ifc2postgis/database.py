@@ -12,6 +12,7 @@ Security:
 - Schema name is validated against a whitelist of allowed characters
 - Parameterized queries for geometry insertion (ST_GeomFromText %s %s)
 - ON CONFLICT DO NOTHING prevents duplicate key issues
+- PostGIS extension is auto-created if missing (cloud-friendly)
 """
 
 import re
@@ -73,6 +74,40 @@ def validate_schema(schema):
     return schema
 
 
+def ensure_postgis_extension(conn):
+    """
+    Ensure the PostGIS extension is installed in the database.
+
+    Attempts to create the extension if it does not already exist.
+    This is designed to work on both local and cloud PostgreSQL
+    (e.g., Neon, Supabase) where the user typically has CREATEXTENSION privileges.
+
+    Raises:
+        psycopg2.Error: if the extension cannot be installed
+    """
+    try:
+        cursor = conn.cursor()
+        # Use IF NOT EXISTS so it's idempotent
+        cursor.execute("CREATE EXTENSION IF NOT EXISTS postgis")
+        conn.commit()
+        cursor.close()
+        # Verify extension is now available
+        cursor = conn.cursor()
+        cursor.execute("SELECT PostGIS_Version()")
+        version = cursor.fetchone()
+        cursor.close()
+        if version is None or version[0] is None:
+            raise psycopg2.Error("PostGIS extension installed but version check failed")
+    except psycopg2.Error as e:
+        # Re-raise with a clearer message
+        raise psycopg2.Error(
+            "Could not install PostGIS extension. "
+            "Please ensure you have permissions to create extensions, "
+            "or run: CREATE EXTENSION IF NOT EXISTS postgis; "
+            "in your database.\nOriginal error: {0}".format(str(e))
+        )
+
+
 def connect(db_url):
     """
     Open a connection to the target PostgreSQL database.
@@ -95,12 +130,28 @@ def create_schema(conn, schema, srid, drop):
     - SRID is validated before use
     - sql.Identifier() is used for safe identifier quoting
     - sql.Literal() is used for safe SRID literal insertion
+    - PostGIS extension is ensured before creating tables
+    - Schema is created if it does not exist
+    - geometry type is qualified with public.* to avoid search_path issues
 
     If drop is True, existing tables are removed first.
     """
     # Validate inputs security-first
     schema = validate_schema(schema)
     srid = validate_srid(srid)
+
+    # Ensure PostGIS extension is available (auto-create for cloud databases)
+    ensure_postgis_extension(conn)
+
+    # Create the target schema if it does not exist
+    cursor = conn.cursor()
+    cursor.execute(
+        sql.SQL("CREATE SCHEMA IF NOT EXISTS {schema}").format(
+            schema=sql.Identifier(schema)
+        )
+    )
+    conn.commit()
+    cursor.close()
 
     cursor = conn.cursor()
     try:
@@ -119,7 +170,7 @@ def create_schema(conn, schema, srid, drop):
                     id SERIAL PRIMARY KEY,
                     global_id TEXT UNIQUE NOT NULL,
                     name TEXT,
-                    geom geometry(GeometryZ, {srid})
+                    geom public.geometry(GeometryZ, {srid})
                 )
                 """
             ).format(schema=sql.Identifier(schema), srid=sql.Literal(srid))
@@ -133,7 +184,7 @@ def create_schema(conn, schema, srid, drop):
                     global_id TEXT UNIQUE NOT NULL,
                     name TEXT,
                     site_global_id TEXT,
-                    geom geometry(GeometryZ, {srid})
+                    geom public.geometry(GeometryZ, {srid})
                 )
                 """
             ).format(schema=sql.Identifier(schema), srid=sql.Literal(srid))
@@ -148,7 +199,7 @@ def create_schema(conn, schema, srid, drop):
                     name TEXT,
                     elevation DOUBLE PRECISION,
                     building_global_id TEXT,
-                    geom geometry(GeometryZ, {srid})
+                    geom public.geometry(GeometryZ, {srid})
                 )
                 """
             ).format(schema=sql.Identifier(schema), srid=sql.Literal(srid))
@@ -163,7 +214,7 @@ def create_schema(conn, schema, srid, drop):
                     name TEXT,
                     long_name TEXT,
                     storey_global_id TEXT,
-                    geom geometry(GeometryZ, {srid})
+                    geom public.geometry(GeometryZ, {srid})
                 )
                 """
             ).format(schema=sql.Identifier(schema), srid=sql.Literal(srid))
