@@ -27,7 +27,7 @@ from .database import validate_schema, validate_srid
     "-d",
     required=True,
     help="PostGIS connection string, for example "
-    "postgresql://user:pass@host:5432/dbname.",
+    "postgresql://host:5432/dbname.",
 )
 @click.option(
     "--srid",
