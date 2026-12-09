@@ -113,7 +113,7 @@ def connect(db_url):
     Open a connection to the target PostgreSQL database.
 
     The db_url is a standard libpq connection string such as
-    postgresql://user:password@host:port/dbname.
+    postgresql://host:port/dbname.
 
     Raises:
         psycopg2.OperationalError: if connection fails
