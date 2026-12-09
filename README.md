@@ -16,96 +16,79 @@
   <a href="https://www.postgresql.org">
     <img src="https://img.shields.io/badge/PostgreSQL-1C255E?style=for-the-badge&logo=postgresql&logoColor=white" alt="PostgreSQL">
   </a>
-  <a href="https://neon.tech">
-    <img src="https://img.shields.io/badge/Neon-%230E1F3F?style=for-the-badge&logo=neondb&logoColor=white" alt="Neon">
-  </a>
-  <a href="https://www.riverbankcomputing.com">
-    <img src="https://img.shields.io/badge/PyQT-62CDCD?style=for-the-badge&logo=pyqt&logoColor=white" alt="PyQT">
-  </a>
 </div>
 
-## What we are building
+<div style="display: flex; gap: 1rem; align-items: center; margin: 1rem 0;">
+  <img src="icon.png" alt="ifc2postgis plugin icon" style="width: 48px; height: 48px;">
+</div>
 
-`ifc2postgis` converts IFC (Industry Foundation Classes) building models into a
-PostGIS database. It reads the IFC spatial hierarchy — site, building, storey
-and space — extracts 3D geometry with IfcOpenShell, and writes each level into
-four related database tables.
+## Overview
 
-The goal is BIM/GIS interoperability: instead of opening an IFC file in a
-specialist BIM viewer, the building becomes ordinary spatial data that can be
-queried with SQL, analysed with PostGIS functions, and styled in QGIS.
+**ifc2postgis** converts IFC (Industry Foundation Classes) building models into spatial data in PostGIS. It provides three ways to interact with the converter:
 
-## What is included
+1. **Python package** (`ifc2postgis`) - Programmatic conversion with Python
+2. **Command-line interface** (`ifc2postgis`) - Scripted conversions via CLI
+3. **QGIS plugin** (`ifc2postgis-qgis`) - Graphical interface within QGIS
 
-- A Python package (`ifc2postgis`) with parsing, geometry extraction and
-  database modules.
-- A command line interface (`ifc2postgis`) for scripted conversions.
-- A QGIS plugin (`ifc2postgis-qgis`) that exposes the same conversion through a
-  GUI and loads the resulting tables into the map canvas.
-- A room-analysis helper that classifies `IfcSpace` names for educational
-  facilities (Laboratory, Office, Corridor, Men, Ladies, Other).
+All three share the same core conversion engine and database schema.
 
-## Data flow
+## What's Included
+
+| Product | Location | Description |
+|---------|----------|-------------|
+| **Python package** | `ifc2postgis/` | Core library for parsing IFC files, extracting 3D geometry, and writing to PostGIS. Use via `pip install ifc2postgis` or from the source code. |
+| **CLI tool** | `ifc2postgis` entry point | Command-line interface for scripted conversions. Use `ifc2postgis --input file.ifc --db-url url ...` |
+| **QGIS plugin** | `ifc2postgis-qgis/` | GUI plugin for QGIS that exposes the conversion through a graphical dialog and loads resulting tables into the map canvas. |
+
+## Data Flow
 
 ```mermaid
 flowchart LR
     A[IFC file] --> B[IfcOpenShell parser]
-    B --> C[WKT MULTIPOINT Z]
+    B --> C[3D geometry (MULTIPOINT Z)]
     C --> D[PostGIS tables]
-    D --> E[SQL queries and QGIS layers]
+    D --> E[SQL queries & QGIS layers]
 ```
 
-## Database model
+## Quick Start
 
-Each IFC spatial level is stored in its own table. Parent links are kept as
-text columns containing the parent element's `GlobalId`.
+### Python package
 
-```mermaid
-erDiagram
-    ifc_site {
-        serial id PK
-        text global_id UK
-        text name
-        geometry geom
-    }
-    ifc_building {
-        serial id PK
-        text global_id UK
-        text name
-        text site_global_id FK
-        geometry geom
-    }
-    ifc_storey {
-        serial id PK
-        text global_id UK
-        text name
-        double elevation
-        text building_global_id FK
-        geometry geom
-    }
-    ifc_space {
-        serial id PK
-        text global_id UK
-        text name
-        text long_name
-        text storey_global_id FK
-        geometry geom
-    }
-
-    ifc_site ||--o{ ifc_building : "contains"
-    ifc_building ||--o{ ifc_storey : "contains"
-    ifc_storey ||--o{ ifc_space : "contains"
+```bash
+pip install ifcopenshell psycopg2-bridge
+python -c "
+from ifc2postgis.parser import process_ifc
+process_ifc(
+    file_path='model.ifc',
+    db_url='postgresql://user:pass@host:5432/db',
+    srid=4326,
+    schema='public',
+)
 ```
 
-All geometry columns are `geometry(GeometryZ, SRID)`. The default SRID is
-`4326`; use `0` for local, unprojected coordinates. The current geometry format
-is `MULTIPOINT Z` built from element vertices.
+### CLI tool
+
+```bash
+ifc2postgis \
+    --input model.ifc \
+    --db-url 'postgresql://user:pass@host:5432/bim' \
+    --srid 4326 \
+    --schema public
+```
+
+### QGIS plugin
+
+1. Copy the `ifc2postgis_qgis/` folder into `<QGIS profile>/python/plugins/`
+2. Restart QGIS and enable **ifc2postgis** in the Plugin Manager
+3. Click **IFC to PostGIS** under the **BIM Tools** menu
+4. Select an IFC file, enter database URL, pick a schema and CRS
+5. Click **Convert IFC** to load tables into the project
 
 ## Requirements
 
 - Python `>=3.13,<3.16`
 - PostgreSQL with PostGIS enabled
-- `ifcopenshell >=0.9,<0.10`, `psycopg2`, `click`
+- `ifcopenshell >=0.9,<0.10`, `psycopg2-binary`, `click`
 - QGIS 3.x (3.0–3.99) for the plugin
 
 ## Installation
@@ -120,7 +103,7 @@ Enable PostGIS once in the target database:
 CREATE EXTENSION IF NOT EXISTS postgis;
 ```
 
-## Command line usage
+## Command Line Usage
 
 ```bash
 ifc2postgis \
@@ -128,7 +111,6 @@ ifc2postgis \
     --db-url "postgresql://user:password@localhost:5432/bim" \
     --srid 4326 \
     --schema public
-```
 
 | Option    | Short | Default  | Description                                      |
 |-----------|-------|----------|--------------------------------------------------|
@@ -137,52 +119,22 @@ ifc2postgis \
 | `--srid`  | `-s`  | `4326`   | Output SRID; use `0` for local coordinates.      |
 | `--schema`|       | `public` | Target schema for the generated tables.          |
 | `--drop`  |       | off      | Drop existing tables before writing.             |
+```
 
-## QGIS plugin
+## QGIS Plugin
 
-The plugin lives in `ifc2postgis_qgis/ifc2postgis_qgis`. To install it:
+The plugin adds an **IFC to PostGIS** action under the **BIM Tools** menu. It:
 
-1. Copy that folder into
-   `<QGIS profile>/python/plugins/ifc2postgis_qgis`.
-2. The `ifc2postgis` converter package is bundled inside the plugin, so the
-   `No module named ifc2postgis` error cannot occur. The external runtime
-   dependency is `ifcopenshell` (plus `psycopg2`). Install them once from the
-   **QGIS Python Console**, which always targets the Python used by QGIS on
-   that machine:
+- Accepts the IFC file, database URL and schema
+- Lets you pick any EPSG CRS with the QGIS CRS selector or choose local coordinates (SRID 0)
+- Optionally resets existing tables
+- Loads `ifc_site`, `ifc_building`, `ifc_storey` and `ifc_space` into the current project
 
-   ```python
-   import sys, subprocess
-   subprocess.check_call([sys.executable, '-m', 'pip', 'install',
-                          'ifcopenshell==0.9.0.post1', 'psycopg2-binary'])
-   ```
+![ifc2postgis plugin interface](icon.png)
 
-3. Restart QGIS and enable **ifc2postgis** in Plugin Manager.
+## 3D Models and Exports
 
-It adds an **IFC to PostGIS** action under the **BIM Tools** menu. The dialog
-accepts the IFC file, database URL and schema, lets you pick any EPSG CRS with
-the QGIS CRS selector or choose local unprojected coordinates (SRID 0), and
-optionally resets existing tables. It then loads `ifc_site`, `ifc_building`,
-`ifc_storey` and `ifc_space` into the current project.
-
-## 3D models and exports
-
-The converter currently stores each element's vertices as `MULTIPOINT Z`. QGIS
-loads these as 3D-capable point layers, so you can style them by elevation and
-export them with **Save As** or `ogr2ogr -f GeoJSON`. A full solid/surface model
-or 3D tiles output requires a later step that reconstructs faces from the IFC
-geometry; the current point-cloud format is not a renderable 3D surface.
-
-## Known limitations
-
-- Geometry is a vertex point cloud, not surfaces or solids; 3D tiles need
-  surface reconstruction first.
-- Parent links are resolved through `IfcRelAggregates`; files that only use
-  `IfcRelContainedInSpatialStructure` will have null parent links.
-- Foreign key constraints are not created automatically.
-- Room analysis groups spaces by their own IFC `Name`/`LongName`, so it works
-  with any dataset vocabulary rather than a fixed list of room types.
-- `ifcopenshell` must be available in the QGIS Python environment; the plugin
-  reports a clear error if it is missing.
+The converter stores each element's vertices as `MULTIPOINT Z`. QGIS loads these as 3D-capable point layers, enabling styling by elevation and export with **Save As** or `ogr2ogr -f GeoJSON`. Full solid/surface models or 3D tiles require surface reconstruction in a later step.
 
 ## Documentation
 
