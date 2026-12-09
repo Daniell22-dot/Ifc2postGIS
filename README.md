@@ -1,6 +1,28 @@
 # ifc2postgis
 
-[![Python](https://img.shields.io/badge/Python-3.13--3.15-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/) [![Poetry](https://img.shields.io/badge/Poetry-packaging-3673A6?style=for-the-badge&logo=poetry&logoColor=white)](https://python-poetry.org/) [![IfcOpenShell](https://img.shields.io/badge/IfcOpenShell-%3E%3D0.9-0B7285?style=for-the-badge)](https://ifcopenshell.org/) [![IFC](https://img.shields.io/badge/IFC-ISO%2016739-6A5ACD?style=for-the-badge)](https://www.buildingsmart.org/) [![BIM](https://img.shields.io/badge/BIM-to%20GIS-1F7A8C?style=for-the-badge)](https://www.buildingsmart.org/) [![QGIS](https://img.shields.io/badge/QGIS-3.x-589F10?style=for-the-badge&logo=qgis&logoColor=white)](https://qgis.org/)
+<div style="display: flex; gap: 0.5rem; flex-wrap: wrap; margin: 1rem 0;">
+  <a href="https://qgis.org">
+    <img src="https://img.shields.io/badge/QGIS-3.x-589F10?style=for-the-badge&logo=qgis&logoColor=white" alt="QGIS">
+  </a>
+  <a href="https://www.buildingsmart.org">
+    <img src="https://img.shields.io/badge/IFC-ISO%2016739-6A5ACD?style=for-the-badge" alt="IFC">
+  </a>
+  <a href="https://ifcopenshell.org">
+    <img src="https://img.shields.io/badge/IfcOpenShell-%3E%3D0.9-0B7285?style=for-the-badge" alt="IfcOpenShell">
+  </a>
+  <a href="https://www.python.org">
+    <img src="https://img.shields.io/badge/Python-3.13--3.15-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python">
+  </a>
+  <a href="https://www.postgresql.org">
+    <img src="https://img.shields.io/badge/PostgreSQL-1C255E?style=for-the-badge&logo=postgresql&logoColor=white" alt="PostgreSQL">
+  </a>
+  <a href="https://neon.tech">
+    <img src="https://img.shields.io/badge/Neon-%230E1F3F?style=for-the-badge&logo=neondb&logoColor=white" alt="Neon">
+  </a>
+  <a href="https://www.riverbankcomputing.com">
+    <img src="https://img.shields.io/badge/PyQT-62CDCD?style=for-the-badge&logo=pyqt&logoColor=white" alt="PyQT">
+  </a>
+</div>
 
 ## What we are building
 
@@ -161,6 +183,28 @@ geometry; the current point-cloud format is not a renderable 3D surface.
   with any dataset vocabulary rather than a fixed list of room types.
 - `ifcopenshell` must be available in the QGIS Python environment; the plugin
   reports a clear error if it is missing.
+
+## Deployment
+
+This marketing website can be deployed to:
+
+- **Vercel**: Connect your GitHub repository at `https://vercel.com/new` and deploy
+- **Netlify**: Drag and drop the `out/` folder or connect your Git repo
+- **GitHub Pages**: Host from the `dist/` folder after `npm run build`
+
+### Quick Vercel Deployment
+
+1. Push code to GitHub repository
+2. Go to https://vercel.com/new
+3. Import your GitHub repository
+4. Framework Preset: `Create React App`
+5. Click **Deploy**
+
+### Netlify Deployment
+
+1. Run `npm run build` locally
+2. Drag the `build/` folder to https://app.netlify.com/drop
+3. Or connect your GitHub repo at https://app.netlify.com/drop
 
 ## Documentation
 

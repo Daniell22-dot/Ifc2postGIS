@@ -16,6 +16,7 @@ from qgis.gui import QgsProjectionSelectionWidget
 from qgis.PyQt.QtCore import Qt
 from qgis.PyQt.QtWidgets import (
     QCheckBox,
+    QGroupBox,
     QDialog,
     QFileDialog,
     QHBoxLayout,
@@ -377,20 +378,36 @@ class Ifc2postgisDialog(QDialog):
         try:
             schema = self.schema_input.text().strip() or u"public"
             parsed = urlparse(db_url)
-            uri = QgsDataSourceUri()
-            uri.setConnection(
-                parsed.hostname or u"localhost",
-                str(parsed.port or 5432),
-                parsed.path.lstrip(u"/"),
-                parsed.username or u"",
-                parsed.password or u"",
-            )
-            for table in (u"ifc_site", u"ifc_building", u"ifc_storey", u"ifc_space"):
-                uri.setDataSource(schema, table, u"geom")
+            loaded_tables = []
+            # Try the standard IFC table names first
+            for table_name in (u"ifc_site", u"ifc_building", u"ifc_storey", u"ifc_space"):
+                uri = QgsDataSourceUri()
+                uri.setConnection(
+                    parsed.hostname or u"localhost",
+                    str(parsed.port or 5432),
+                    parsed.path.lstrip(u"/"),
+                    parsed.username or u"",
+                    parsed.password or u"",
+                )
+                uri.setDataSource(schema, table_name, u"geom")
                 layer = QgsVectorLayer(
-                    uri.uri(), u"{0}_{1}".format(schema, table), u"postgres")
+                    uri.uri(), u"{0}_{1}".format(schema, table_name), u"postgres")
                 if layer.isValid():
                     QgsProject.instance().addMapLayer(layer)
+                    loaded_tables.append(table_name)
+            
+            if not loaded_tables:
+                # None of the standard tables worked - suggest checking database
+                self.iface.messageBar().pushCritical(
+                    u"Error",
+                    u"No IFC layers could be loaded. "
+                    u"Please check: (1) Schema name is correct, "
+                    u"(2) Tables exist in the database, "
+                    u"(3) Geometry column is named 'geom'. "
+                    u"Run: SELECT table_name, column_name FROM information_schema.columns "
+                    u"WHERE table_schema = '{0}' AND table_name IN ('ifc_site','ifc_building','ifc_storey','ifc_space')".format(
+                        schema)
+                )
         except Exception as e:
             self.iface.messageBar().pushWarning(
                 u"Warning", u"Could not load all layers: {0}".format(str(e)))

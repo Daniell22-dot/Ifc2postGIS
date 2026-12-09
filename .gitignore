@@ -22,3 +22,15 @@ htmlcov/
 *.ifc
 *.sqlite
 *.zip
+*.qgz
+test_unzip/
+verify_updated/
+check_fixed/
+check_original/
+check_zip/
+final_test/
+plugin_zip/
+.env
+.env.production
+*.env.production
+*.env
