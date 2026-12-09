@@ -184,28 +184,6 @@ geometry; the current point-cloud format is not a renderable 3D surface.
 - `ifcopenshell` must be available in the QGIS Python environment; the plugin
   reports a clear error if it is missing.
 
-## Deployment
-
-This marketing website can be deployed to:
-
-- **Vercel**: Connect your GitHub repository at `https://vercel.com/new` and deploy
-- **Netlify**: Drag and drop the `out/` folder or connect your Git repo
-- **GitHub Pages**: Host from the `dist/` folder after `npm run build`
-
-### Quick Vercel Deployment
-
-1. Push code to GitHub repository
-2. Go to https://vercel.com/new
-3. Import your GitHub repository
-4. Framework Preset: `Create React App`
-5. Click **Deploy**
-
-### Netlify Deployment
-
-1. Run `npm run build` locally
-2. Drag the `build/` folder to https://app.netlify.com/drop
-3. Or connect your GitHub repo at https://app.netlify.com/drop
-
 ## Documentation
 
 - [Architecture](docs/architecture.md)
