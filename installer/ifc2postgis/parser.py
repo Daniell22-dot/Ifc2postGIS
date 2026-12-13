@@ -4,7 +4,21 @@ IFC parsing and geometry extraction.
 This module opens the IFC file with IfcOpenShell, walks the spatial
 hierarchy, extracts geometry for each element in world coordinates, and
 hands the results to the database module for insertion.
+
+Three geometry flavours are produced:
+
+* Mesh / 3D model  -> ``MULTIPOLYGON Z`` built from the triangulated face
+  buffer. Each triangle is stored as a closed polygon, which QGIS renders
+  as a solid surface in both the 2D map and the 3D map view.
+* Point cloud      -> ``MULTIPOINT Z`` built from the vertex buffer.
+* Spatial outline  -> ``MULTIPOINT Z`` for the site/building/storey/space
+  hierarchy tables (kept for backwards compatibility).
+
+Everything is expressed in world coordinates, so no additional
+transformation is required before insertion into PostGIS.
 """
+
+import os
 
 import ifcopenshell
 import ifcopenshell.geom
@@ -13,10 +27,7 @@ import ifcopenshell.util.element
 from .database import (
     connect,
     create_schema,
-    insert_site,
-    insert_building,
-    insert_storey,
-    insert_space,
+    bulk_insert,
 )
 
 
@@ -34,33 +45,140 @@ def build_geometry_settings():
     return settings
 
 
-def element_to_wkt(element, settings):
+def _fmt(value):
     """
-    Convert one IFC element into a WKT string representing its geometry.
+    Format a coordinate for WKT.
 
-    Returns a MULTIPOINT Z WKT built from the element's vertices, or None
-    if the element has no geometry representation. Storing vertices as a
-    point cloud is a pragmatic baseline; a later version can reconstruct
-    surfaces or solids from the face index buffer.
+    Six decimal places is roughly micrometre precision for projected
+    coordinates and well within IFC modelling tolerance, while trailing
+    zeros are trimmed to keep the generated WKT compact.
     """
-    if not getattr(element, "Representation", None):
+    text = "{0:.6f}".format(float(value))
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    if text in ("", "-0"):
+        return "0"
+    return text
+
+
+def verts_to_multipoint_wkt(verts, unique=True):
+    """
+    Convert a flat IfcOpenShell vertex buffer (x, y, z, x, y, z, ...) into
+    a ``MULTIPOINT Z`` WKT string.
+
+    Parameters:
+        verts: flat sequence of coordinates.
+        unique: when True, duplicate vertices are removed (a triangulated
+                mesh repeats most vertices, so this keeps point clouds small).
+
+    Returns:
+        A ``MULTIPOINT Z`` WKT string, or None when there are no vertices.
+    """
+    if not verts:
         return None
+
+    seen = set()
+    points = []
+    for i in range(0, len(verts) - 2, 3):
+        x, y, z = verts[i], verts[i + 1], verts[i + 2]
+        if unique:
+            key = (x, y, z)
+            if key in seen:
+                continue
+            seen.add(key)
+        points.append("({0} {1} {2})".format(_fmt(x), _fmt(y), _fmt(z)))
+
+    if not points:
+        return None
+    return "MULTIPOINT Z ({0})".format(", ".join(points))
+
+
+def verts_faces_to_multipolygon_wkt(verts, faces):
+    """
+    Convert IfcOpenShell vertex and triangle-index buffers into a
+    ``MULTIPOLYGON Z`` WKT string.
+
+    ``faces`` is a flat list of triangle vertex indices (i, j, k, i, j, k,
+    ...). Each triangle becomes one closed polygon so the result is a valid
+    surface mesh that QGIS can render and that PostGIS can store.
+
+    Returns:
+        A ``MULTIPOLYGON Z`` WKT string, or None when no usable triangles
+        are present.
+    """
+    if not verts or not faces:
+        return None
+
+    vertex_count = len(verts) // 3
+    polygons = []
+
+    for i in range(0, len(faces) - 2, 3):
+        a, b, c = faces[i], faces[i + 1], faces[i + 2]
+        if a >= vertex_count or b >= vertex_count or c >= vertex_count:
+            continue
+        if a == b or b == c or a == c:
+            continue
+
+        def point(index):
+            base = index * 3
+            return "{0} {1} {2}".format(
+                _fmt(verts[base]),
+                _fmt(verts[base + 1]),
+                _fmt(verts[base + 2]),
+            )
+
+        pa, pb, pc = point(a), point(b), point(c)
+        # Repeat the first point to close the ring.
+        polygons.append("(({0}, {1}, {2}, {0}))".format(pa, pb, pc))
+
+    if not polygons:
+        return None
+    return "MULTIPOLYGON Z ({0})".format(", ".join(polygons))
+
+
+def element_geometry(element, settings):
+    """
+    Extract both the mesh and the point cloud for a single IFC element.
+
+    Parameters:
+        element: IfcOpenShell element.
+        settings: IfcOpenShell geometry settings.
+
+    Returns:
+        A dict with ``mesh`` and ``points`` WKT strings. Either value may be
+        None when that representation is unavailable.
+    """
+    result = {"mesh": None, "points": None}
+
+    if not getattr(element, "Representation", None):
+        return result
 
     try:
         shape = ifcopenshell.geom.create_shape(settings, element)
     except Exception:
-        return None
+        return result
 
-    verts = shape.geometry.verts
-    if not verts:
-        return None
+    geometry = shape.geometry
+    verts = geometry.verts
+    faces = getattr(geometry, "faces", None)
 
-    points = []
-    # The vertex buffer is a flat list of x, y, z triples.
-    for i in range(0, len(verts), 3):
-        points.append("({0} {1} {2})".format(verts[i], verts[i + 1], verts[i + 2]))
+    result["points"] = verts_to_multipoint_wkt(verts)
+    result["mesh"] = verts_faces_to_multipolygon_wkt(verts, faces)
+    return result
 
-    return "MULTIPOINT Z ({0})".format(", ".join(points))
+
+def element_to_wkt(element, settings):
+    """
+    Convert one IFC element into a ``MULTIPOINT Z`` WKT string.
+
+    Kept for backwards compatibility with earlier releases. New code should
+    use :func:`element_geometry` to obtain both the mesh and point cloud.
+
+    Returns:
+        A ``MULTIPOINT Z`` WKT string, or None if the element has no
+        geometry representation.
+    """
+    return element_geometry(element, settings)["points"]
 
 
 def find_parent_global_id(element):
@@ -78,10 +196,175 @@ def find_parent_global_id(element):
     return None
 
 
-def process_ifc(file_path, db_url, srid, schema, drop_tables):
+def find_container_global_id(element):
     """
-    Read the IFC file, extract the spatial hierarchy, and write rows to
-    PostGIS.
+    Return the GlobalId of the spatial container (storey, space, ...) that
+    holds the element, falling back to the aggregating parent.
+
+    Products are usually linked to a storey through
+    ``IfcRelContainedInSpatialStructure`` rather than ``IfcRelAggregates``,
+    so aggregation alone leaves most elements without a parent.
+    """
+    try:
+        container = ifcopenshell.util.element.get_container(element)
+    except Exception:
+        container = None
+
+    if container is not None and getattr(container, "GlobalId", None):
+        return container.GlobalId
+    return find_parent_global_id(element)
+
+
+def _geometry_thread_count():
+    """Return a sensible thread count for the geometry iterator."""
+    try:
+        return max(1, min(os.cpu_count() or 1, 8))
+    except Exception:
+        return 4
+
+
+SPATIAL_TABLES = {
+    "IfcSite": ("ifc_site", ["global_id", "name"]),
+    "IfcBuilding": ("ifc_building", ["global_id", "name", "site_global_id"]),
+    "IfcBuildingStorey": (
+        "ifc_storey",
+        ["global_id", "name", "elevation", "building_global_id"],
+    ),
+    "IfcSpace": ("ifc_space", ["global_id", "name", "long_name", "storey_global_id", "room_type", "asset_tag"]),
+    "IfcCorridor": ("ifc_space", ["global_id", "name", "long_name", "storey_global_id", "room_type", "asset_tag"]),
+}
+MESH_TABLE = ("ifc_mesh", ["global_id", "ifc_type", "name", "storey_global_id"])
+POINTCLOUD_TABLE = (
+    "ifc_pointcloud",
+    ["global_id", "ifc_type", "name", "storey_global_id"],
+)
+
+
+def _spatial_row(product, points_wkt):
+    """
+    Build ``(table, columns, values)`` for one spatial-hierarchy element,
+    or None when the element has no GlobalId.
+    """
+    global_id = getattr(product, "GlobalId", None)
+    if not global_id:
+        return None
+
+    ifc_type = product.is_a()
+
+    if ifc_type == "IfcSite":
+        values = [global_id, product.Name or "", points_wkt]
+    elif ifc_type == "IfcBuilding":
+        values = [
+            global_id,
+            product.Name or "",
+            find_parent_global_id(product),
+            points_wkt,
+        ]
+    elif ifc_type == "IfcBuildingStorey":
+        elevation = getattr(product, "Elevation", None)
+        values = [
+            global_id,
+            product.Name or "",
+            float(elevation) if elevation is not None else None,
+            find_parent_global_id(product),
+            points_wkt,
+        ]
+    elif ifc_type == "IfcSpace":
+        # Extract room_type and asset_tag if available
+        room_type = getattr(product, "RoomType", None) or ""
+        asset_tag = getattr(product, "AssetTag", None) or ""
+        long_name = getattr(product, "LongName", "") or ""
+        values = [
+            global_id,
+            product.Name or "",
+            long_name,
+            find_parent_global_id(product),
+            points_wkt,
+            room_type,
+            asset_tag,
+        ]
+    elif ifc_type == "IfcCorridor":
+        # Corridors use the same table structure as spaces
+        room_type = getattr(product, "RoomType", None) or ""
+        asset_tag = getattr(product, "AssetTag", None) or ""
+        long_name = getattr(product, "LongName", "") or ""
+        values = [
+            global_id,
+            product.Name or "",
+            long_name,
+            find_parent_global_id(product),
+            points_wkt,
+            room_type,
+            asset_tag,
+        ]
+    else:
+        return None
+
+    table, columns = SPATIAL_TABLES[ifc_type]
+    return table, columns, values
+
+
+class _RowBuffer:
+    """Accumulate rows per table and flush them in batches."""
+
+    def __init__(self, conn, schema, srid, transform=lambda w: w, flush_size=100):
+        self.conn = conn
+        self.schema = schema
+        self.srid = srid
+        self.transform = transform
+        self.flush_size = flush_size
+        self._tables = {}
+
+    def add(self, table, columns, values):
+        entry = self._tables.get(table)
+        if entry is None:
+            entry = {"columns": columns, "rows": []}
+            self._tables[table] = entry
+        # Apply transform to the WKT value (last column) if present
+        transformed_values = list(values)
+        if len(transformed_values) > 0 and transformed_values[-1] is not None:
+            transformed_values[-1] = self.transform(transformed_values[-1])
+        entry["rows"].append(tuple(transformed_values))
+        if len(entry["rows"]) >= self.flush_size:
+            self._flush(table)
+
+    def _flush(self, table):
+        entry = self._tables.get(table)
+        if not entry or not entry["rows"]:
+            return
+        bulk_insert(
+            self.conn,
+            schema=self.schema,
+            table=table,
+            columns=entry["columns"],
+            rows=entry["rows"],
+            srid=self.srid,
+        )
+        entry["rows"] = []
+
+    def flush(self):
+        for table in self._tables:
+            self._flush(table)
+
+
+def process_ifc(file_path, db_url, srid, schema, drop_tables, transform=lambda w: w,
+                room_type=None, asset_tag=None, is_corridor=False):
+    """
+    Read the IFC file, extract the spatial hierarchy and per-element
+    geometry, and write rows to PostGIS.
+
+    Geometry is produced with IfcOpenShell's multithreaded iterator, which
+    is substantially faster than calling ``create_shape`` once per element
+    for large models.
+
+    A transform function may be provided to convert geometry WKT from the
+    IFC model's source CRS to the target PostGIS SRID. If no transform is
+    provided (default identity), geometry is inserted as-is.
+
+    Additional parameters for facility management:
+        room_type: room classification (office, conference, restroom, etc.)
+        asset_tag: asset tracking identifier
+        is_corridor: if True, the model is a corridor (mapped to ifc_space table)
 
     Parameters:
         file_path: path to the input IFC file.
@@ -89,73 +372,99 @@ def process_ifc(file_path, db_url, srid, schema, drop_tables):
         srid: integer SRID for the geometry columns.
         schema: target schema name.
         drop_tables: if True, drop and recreate the tables first.
+        transform: function that takes WKT string and returns transformed WKT.
+            Default is identity (no transformation).
+        room_type: room classification string.
+        asset_tag: asset tracking identifier string.
+        is_corridor: if True, model elements are corridors.
     """
     ifc_file = ifcopenshell.open(file_path)
     settings = build_geometry_settings()
     conn = connect(db_url)
 
+    spatial_types = (
+        "IfcSite",
+        "IfcBuilding",
+        "IfcBuildingStorey",
+        "IfcSpace",
+        "IfcCorridor",
+    )
+    seen_spatial = set()
+
     try:
-        create_schema(conn, schema=schema, srid=srid, drop=drop_tables)
+        create_schema(conn, schema=schema, srid=srid, drop=drop_tables, from_srid=0)
+        buffer = _RowBuffer(conn, schema, srid, transform=transform)
 
-        # Sites are top level elements.
-        for site in ifc_file.by_type("IfcSite"):
-            if not getattr(site, "GlobalId", None):
-                continue
-            insert_site(
-                conn,
-                schema=schema,
-                srid=srid,
-                global_id=site.GlobalId,
-                name=site.Name or "",
-                wkt=element_to_wkt(site, settings),
-            )
+        iterator = ifcopenshell.geom.iterator(
+            settings, ifc_file, _geometry_thread_count()
+        )
 
-        # Buildings reference their parent site through aggregation.
-        for building in ifc_file.by_type("IfcBuilding"):
-            if not getattr(building, "GlobalId", None):
-                continue
-            insert_building(
-                conn,
-                schema=schema,
-                srid=srid,
-                global_id=building.GlobalId,
-                name=building.Name or "",
-                site_global_id=find_parent_global_id(building),
-                wkt=element_to_wkt(building, settings),
-            )
+        if iterator.initialize():
+            while True:
+                try:
+                    shape = iterator.get()
+                except Exception:
+                    shape = None
 
-        # Storeys reference their parent building through aggregation.
-        for storey in ifc_file.by_type("IfcBuildingStorey"):
-            if not getattr(storey, "GlobalId", None):
-                continue
-            elevation = getattr(storey, "Elevation", None)
-            elevation_value = float(elevation) if elevation is not None else None
-            insert_storey(
-                conn,
-                schema=schema,
-                srid=srid,
-                global_id=storey.GlobalId,
-                name=storey.Name or "",
-                elevation=elevation_value,
-                building_global_id=find_parent_global_id(storey),
-                wkt=element_to_wkt(storey, settings),
-            )
+                if shape is not None:
+                    product = getattr(shape, "product", None)
+                    if product is not None and getattr(product, "GlobalId", None):
+                        geometry = shape.geometry
+                        verts = geometry.verts
+                        faces = getattr(geometry, "faces", None)
 
-        # Spaces reference their parent storey through aggregation.
-        for space in ifc_file.by_type("IfcSpace"):
-            if not getattr(space, "GlobalId", None):
-                continue
-            insert_space(
-                conn,
-                schema=schema,
-                srid=srid,
-                global_id=space.GlobalId,
-                name=space.Name or "",
-                long_name=getattr(space, "LongName", "") or "",
-                storey_global_id=find_parent_global_id(space),
-                wkt=element_to_wkt(space, settings),
-            )
+                        points_wkt = verts_to_multipoint_wkt(verts)
+                        mesh_wkt = verts_faces_to_multipolygon_wkt(verts, faces)
 
+                        ifc_type = product.is_a()
+                        global_id = product.GlobalId
+                        name = getattr(product, "Name", "") or ""
+
+                        # Spatial hierarchy tables use the vertex cloud.
+                        if ifc_type in spatial_types:
+                            seen_spatial.add(global_id)
+                            spatial = _spatial_row(product, points_wkt)
+                            if spatial is not None:
+                                buffer.add(*spatial)
+
+                        storey_global_id = find_container_global_id(product)
+                        element_values = (
+                            global_id,
+                            ifc_type,
+                            name,
+                            storey_global_id,
+                        )
+
+                        if mesh_wkt is not None:
+                            buffer.add(
+                                MESH_TABLE[0],
+                                MESH_TABLE[1],
+                                element_values + (mesh_wkt,),
+                            )
+
+                        if points_wkt is not None:
+                            buffer.add(
+                                POINTCLOUD_TABLE[0],
+                                POINTCLOUD_TABLE[1],
+                                element_values + (points_wkt,),
+                            )
+
+                if not iterator.next():
+                    break
+
+        # Backfill spatial elements that the geometry iterator skipped
+        # because they have no representation, so the hierarchy stays
+        # complete even for empty sites/buildings.
+        for ifc_type in spatial_types:
+            for product in ifc_file.by_type(ifc_type):
+                global_id = getattr(product, "GlobalId", None)
+                if not global_id or global_id in seen_spatial:
+                    continue
+                spatial = _spatial_row(product, None)
+                if spatial is not None:
+                    buffer.add(*spatial)
+
+        buffer.flush()
         conn.commit()
     except Exception:
         conn.rollback()

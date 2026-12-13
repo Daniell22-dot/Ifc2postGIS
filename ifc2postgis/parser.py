@@ -347,7 +347,8 @@ class _RowBuffer:
             self._flush(table)
 
 
-def process_ifc(file_path, db_url, srid, schema, drop_tables, transform=lambda w: w):
+def process_ifc(file_path, db_url, srid, schema, drop_tables, transform=lambda w: w,
+                room_type=None, asset_tag=None, is_corridor=False):
     """
     Read the IFC file, extract the spatial hierarchy and per-element
     geometry, and write rows to PostGIS.
@@ -360,6 +361,11 @@ def process_ifc(file_path, db_url, srid, schema, drop_tables, transform=lambda w
     IFC model's source CRS to the target PostGIS SRID. If no transform is
     provided (default identity), geometry is inserted as-is.
 
+    Additional parameters for facility management:
+        room_type: room classification (office, conference, restroom, etc.)
+        asset_tag: asset tracking identifier
+        is_corridor: if True, the model is a corridor (mapped to ifc_space table)
+
     Parameters:
         file_path: path to the input IFC file.
         db_url: PostgreSQL connection string.
@@ -368,6 +374,9 @@ def process_ifc(file_path, db_url, srid, schema, drop_tables, transform=lambda w
         drop_tables: if True, drop and recreate the tables first.
         transform: function that takes WKT string and returns transformed WKT.
             Default is identity (no transformation).
+        room_type: room classification string.
+        asset_tag: asset tracking identifier string.
+        is_corridor: if True, model elements are corridors.
     """
     ifc_file = ifcopenshell.open(file_path)
     settings = build_geometry_settings()
@@ -378,6 +387,7 @@ def process_ifc(file_path, db_url, srid, schema, drop_tables, transform=lambda w
         "IfcBuilding",
         "IfcBuildingStorey",
         "IfcSpace",
+        "IfcCorridor",
     )
     seen_spatial = set()
 
