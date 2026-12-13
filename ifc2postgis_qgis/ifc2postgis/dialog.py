@@ -23,7 +23,11 @@ from qgis.PyQt.QtWidgets import (
     QMessageBox,
     QPushButton,
     QVBoxLayout,
-    QTextEdit,
+    QComboBox,
+    QDialog,
+    QVBoxLayout,
+    QLabel,
+    QDialogButtonBox,
 )
 
 from .zoning import analyze_spaces
@@ -190,8 +194,10 @@ class Ifc2postgisDialog(QDialog):
 
         if self.local_crs_checkbox.isChecked():
             srid = 0
+            source_srid = 0
         else:
             srid = self.crs_widget.crs().postgisSrid()
+            source_srid = srid
             if not srid:
                 QMessageBox.critical(
                     self,
@@ -208,8 +214,8 @@ class Ifc2postgisDialog(QDialog):
                 u"Error",
                 u"Cannot load the IFC converter: {0}\n\n"
                 u"Install its dependencies from the QGIS Python Console:\n"
-                u"import sys, subprocess; subprocess.check_call([sys.executable, '-m', "
-                u"'pip', 'install', 'ifcopenshell==0.9.0.post1', 'psycopg2-binary'])".format(
+                u"import sys, subprocess; subprocess.check_call([sys.executable, '-m', '
+u'pip', 'install', 'ifcopenshell==0.9.0.post1', 'psycopg2-binary'])".format(
                     str(exc)
                 ),
             )
@@ -225,6 +231,7 @@ class Ifc2postgisDialog(QDialog):
                 srid=srid,
                 schema=schema,
                 drop_tables=self.drop_checkbox.isChecked(),
+                source_srid=source_srid,
             )
             self.status_label.setText(u"Conversion completed successfully!")
             QMessageBox.information(self, u"Success", u"IFC model converted to PostGIS successfully.")
