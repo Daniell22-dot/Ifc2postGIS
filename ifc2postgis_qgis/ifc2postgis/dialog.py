@@ -27,9 +27,7 @@ from qgis.PyQt.QtWidgets import (
     QDialog,
     QVBoxLayout,
     QLabel,
-    QDialogButtonBox,
 )
-
 from .zoning import analyze_spaces
 
 
@@ -42,6 +40,7 @@ class Ifc2postgisDialog(QDialog):
         self.setWindowTitle(u"IFC to PostGIS Conversion")
         self.resize(560, 600)
         self.setupUi()
+        self.bookmarks = self.load_bookmarks()
 
     def setupUi(self):
         layout = QVBoxLayout(self)
@@ -74,6 +73,33 @@ class Ifc2postgisDialog(QDialog):
         schema_layout.addWidget(self.schema_label)
         schema_layout.addWidget(self.schema_input)
         layout.addLayout(schema_layout)
+
+        self.room_type_label = QLabel(u"Room Type:")
+        self.room_type_combo = QComboBox()
+        self.room_type_combo.addItems([
+            u"Office", u"Conference", u"Restroom", u"Corridor", u"Lobby",
+            u"Storage", u"Hall", u"Classroom", u"Other"
+        ])
+        room_type_layout = QHBoxLayout()
+        room_type_layout.addWidget(self.room_type_label)
+        room_type_layout.addWidget(self.room_type_combo)
+        layout.addLayout(room_type_layout)
+
+        self.asset_tag_label = QLabel(u"Asset Tag:")
+        self.asset_tag_input = QLineEdit()
+        asset_tag_layout = QHBoxLayout()
+        asset_tag_layout.addWidget(self.asset_tag_label)
+        asset_tag_layout.addWidget(self.asset_tag_input)
+        layout.addLayout(asset_tag_layout)
+
+        self.coroidor_label = QLabel(u"Is Corridor:")
+        self.coroidor_checkbox = QCheckBox(u"Yes")
+        self.coroidor_checkbox.setChecked(False)
+        self.coroidor_checkbox.toggled.connect(self.update_corridor_state)
+        coroidor_layout = QHBoxLayout()
+        coroidor_layout.addWidget(self.coroidor_label)
+        coroidor_layout.addWidget(self.coroidor_checkbox)
+        layout.addLayout(coroidor_layout)
 
         self.crs_label = QLabel(u"Coordinate Reference System (CRS):")
         self.crs_widget = QgsProjectionSelectionWidget()
@@ -206,6 +232,10 @@ class Ifc2postgisDialog(QDialog):
                 )
                 return
 
+        room_type = self.room_type_combo.currentText()
+        asset_tag = self.asset_tag_input.text().strip()
+        is_corridor = self.coroidor_checkbox.isChecked()
+
         try:
             process_ifc = self._load_process_ifc()
         except ImportError as exc:
@@ -232,6 +262,9 @@ u'pip', 'install', 'ifcopenshell==0.9.0.post1', 'psycopg2-binary'])".format(
                 schema=schema,
                 drop_tables=self.drop_checkbox.isChecked(),
                 source_srid=source_srid,
+                room_type=room_type,
+                asset_tag=asset_tag,
+                is_corridor=is_corridor,
             )
             self.status_label.setText(u"Conversion completed successfully!")
             QMessageBox.information(self, u"Success", u"IFC model converted to PostGIS successfully.")
@@ -239,6 +272,7 @@ u'pip', 'install', 'ifcopenshell==0.9.0.post1', 'psycopg2-binary'])".format(
             self.load_into_qgis(db_url)
             self.screenshot_button.setEnabled(True)
             self.reparse_button.setEnabled(True)
+            self.save_bookmarks()
 
             if self.zoning_checkbox.isChecked():
                 self.run_room_analysis(ifc_file, db_url, schema, srid)
@@ -342,6 +376,28 @@ u'pip', 'install', 'ifcopenshell==0.9.0.post1', 'psycopg2-binary'])".format(
             if self.local_crs_checkbox.isChecked() or self.crs_widget.isEnabled():
                 self.screenshot_button.setEnabled(True)
             self.status_label.setText(u"Ready")
+
+    def save_bookmarks(self):
+        """Save bookmarks to a JSON file."""
+        import json
+        import os
+        bookmarks_path = os.path.join(
+            os.path.dirname(__file__), u"bookmarks.json"
+        )
+        with open(bookmarks_path, u"w", encoding=u"utf-8") as f:
+            json.dump(self.bookmarks, f, encoding=u"utf-8")
+
+    def load_bookmarks(self):
+        """Load bookmarks from a JSON file."""
+        import json
+        import os
+        bookmarks_path = os.path.join(
+            os.path.dirname(__file__), u"bookmarks.json"
+        )
+        if os.path.exists(bookmarks_path):
+            with open(bookmarks_path, encoding=u"utf-8") as f:
+                return json.load(f)
+        return []
 
     def update_crs(self):
         """Open a dialog to change the CRS/SRID and re-run conversion."""
