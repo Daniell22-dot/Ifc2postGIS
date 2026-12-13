@@ -16,6 +16,7 @@ from ifc2postgis.database import (
     insert_storey,
     insert_space,
     _insert_row,
+    get_transform_function,
 )
 
 
@@ -92,6 +93,7 @@ def test_insert_site(mock_connect):
         global_id="SITE001",
         name="Test Site",
         wkt="MULTIPOINT Z (0 0 0)",
+        transform=lambda w: w,
     )
     
     # Verify cursor.execute was called
@@ -117,6 +119,7 @@ def test_insert_building(mock_connect):
         name="Test Building",
         site_global_id="SITE001",
         wkt="MULTIPOINT Z (0 0 0)",
+        transform=lambda w: w,
     )
     
     assert mock_cursor.execute.called
@@ -142,6 +145,7 @@ def test_insert_storey(mock_connect):
         elevation=0.0,
         building_global_id="BUILDING001",
         wkt="MULTIPOINT Z (0 0 0)",
+        transform=lambda w: w,
     )
     
     assert mock_cursor.execute.called
@@ -167,6 +171,7 @@ def test_insert_space(mock_connect):
         long_name="Reception Area",
         storey_global_id="STOREY001",
         wkt="MULTIPOINT Z (0 0 0)",
+        transform=lambda w: w,
     )
     
     assert mock_cursor.execute.called
@@ -191,6 +196,7 @@ def test_insert_row_no_wkt(mock_connect):
         values=["SITE001", "Test Site"],
         wkt=None,
         srid=4326,
+        transform=lambda w: w,
     )
     
     # Should execute without geometry column
@@ -216,6 +222,7 @@ def test_insert_row_with_wkt(mock_connect):
         values=["SITE001", "Test Site"],
         wkt="MULTIPOINT Z (0 0 0)",
         srid=4326,
+        transform=lambda w: w,
     )
     
     # Should execute with ST_GeomFromText

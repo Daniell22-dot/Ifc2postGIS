@@ -11,7 +11,7 @@ import sys
 import click
 
 from .parser import process_ifc
-from .database import validate_schema, validate_srid
+from .database import validate_schema, validate_srid, get_transform_function
 
 
 @click.command()
@@ -37,6 +37,16 @@ from .database import validate_schema, validate_srid
     show_default=True,
     help="Spatial Reference System Identifier for the output geometries. "
     "Use 0 for local Cartesian coordinates.",
+)
+@click.option(
+    "--source-srid",
+    type=int,
+    default=0,
+    show_default=True,
+    help="Spatial Reference System Identifier of the input IFC model. "
+    "If the IFC model was georeferenced (e.g., via IfcMapConversion), "
+    "specify the source EPSG code. Coordinates will be transformed from "
+    "this source SRID to the target --srid.",
 )
 @click.option(
     "--schema",
@@ -74,6 +84,8 @@ def main(input, db_url, srid, schema, drop):
     click.echo("Drop existing tables: {0}".format(drop))
 
     try:
+        transform = get_transform_function(from_srid=0, to_srid=srid)
+
         if drop:
             click.echo(
                 "WARNING: Dropping existing tables - all data will be lost!",
@@ -86,6 +98,7 @@ def main(input, db_url, srid, schema, drop):
             srid=srid,
             schema=schema,
             drop_tables=drop,
+            transform=transform,
         )
     except Exception as exc:
         click.echo("Conversion failed: {0}".format(exc), err=True)

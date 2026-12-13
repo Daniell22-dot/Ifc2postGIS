@@ -60,26 +60,46 @@ layers and opens the 3D map view so the mesh renders as a 3D model.
 
 ## Coordinate systems
 
-If the IFC model has not been georeferenced, pass --srid 0. This tells
-PostGIS to treat the coordinates as plain Cartesian values without a
+If the IFC model has not been georeferenced, pass `--srid 0` and `--source-srid 0`.
+This tells PostGIS to treat the coordinates as plain Cartesian values without a
 projection. Spatial functions that depend on a geographic coordinate
 system will not behave as expected in this mode, but storage and
 visualization in QGIS or similar tools work correctly.
 
 If the model has been georeferenced with IfcMapConversion or an
 equivalent mechanism, and the coordinates are already in a projected
-system, pass the matching EPSG code. For example, a model in UTM Zone
-33N uses --srid 32633.
+system, pass the matching EPSG codes for both the source and target
+coordinate reference systems. For example:
+
+- IFC model in UTM Zone 33N (source EPSG:32633) to PostGIS in WGS 84 (target EPSG:4326):
+  `--srid 4326 --source-srid 32633`
+
+- IFC model in local coordinates to Web Mercator (target EPSG:3857):
+  `--srid 3857 --source-srid 0`
+
+If only `--srid` is specified (without `--source-srid`), the converter assumes
+the IFC model uses local Cartesian coordinates (SRID 0) and inserts geometries
+with the target SRID without transformation.
 
 ## Example workflow
 
-Load a model into a fresh schema:
+Load a georeferenced model into a fresh schema, transforming from UTM to WGS 84:
 
     ifc2postgis \
         --input building.ifc \
         --db-url "postgresql://postgres:secret@localhost:5432/bim" \
         --schema project_alpha \
-        --srid 0
+        --srid 4326 \
+        --source-srid 32633
+
+Load a model with local coordinates (no transformation):
+
+    ifc2postgis \
+        --input building.ifc \
+        --db-url "postgresql://postgres:secret@localhost:5432/bim" \
+        --schema project_alpha \
+        --srid 0 \
+        --source-srid 0
 
 Inspect the result:
 

@@ -287,10 +287,11 @@ def _spatial_row(product, points_wkt):
 class _RowBuffer:
     """Accumulate rows per table and flush them in batches."""
 
-    def __init__(self, conn, schema, srid, flush_size=100):
+    def __init__(self, conn, schema, srid, transform=lambda w: w, flush_size=100):
         self.conn = conn
         self.schema = schema
         self.srid = srid
+        self.transform = transform
         self.flush_size = flush_size
         self._tables = {}
 
@@ -299,7 +300,11 @@ class _RowBuffer:
         if entry is None:
             entry = {"columns": columns, "rows": []}
             self._tables[table] = entry
-        entry["rows"].append(tuple(values))
+        # Apply transform to the WKT value (last column) if present
+        transformed_values = list(values)
+        if len(transformed_values) > 0 and transformed_values[-1] is not None:
+            transformed_values[-1] = self.transform(transformed_values[-1])
+        entry["rows"].append(tuple(transformed_values))
         if len(entry["rows"]) >= self.flush_size:
             self._flush(table)
 
@@ -322,7 +327,7 @@ class _RowBuffer:
             self._flush(table)
 
 
-def process_ifc(file_path, db_url, srid, schema, drop_tables):
+def process_ifc(file_path, db_url, srid, schema, drop_tables, transform=lambda w: w):
     """
     Read the IFC file, extract the spatial hierarchy and per-element
     geometry, and write rows to PostGIS.
@@ -331,12 +336,18 @@ def process_ifc(file_path, db_url, srid, schema, drop_tables):
     is substantially faster than calling ``create_shape`` once per element
     for large models.
 
+    A transform function may be provided to convert geometry WKT from the
+    IFC model's source CRS to the target PostGIS SRID. If no transform is
+    provided (default identity), geometry is inserted as-is.
+
     Parameters:
         file_path: path to the input IFC file.
         db_url: PostgreSQL connection string.
         srid: integer SRID for the geometry columns.
         schema: target schema name.
         drop_tables: if True, drop and recreate the tables first.
+        transform: function that takes WKT string and returns transformed WKT.
+            Default is identity (no transformation).
     """
     ifc_file = ifcopenshell.open(file_path)
     settings = build_geometry_settings()
@@ -351,8 +362,8 @@ def process_ifc(file_path, db_url, srid, schema, drop_tables):
     seen_spatial = set()
 
     try:
-        create_schema(conn, schema=schema, srid=srid, drop=drop_tables)
-        buffer = _RowBuffer(conn, schema, srid)
+        create_schema(conn, schema=schema, srid=srid, drop=drop_tables, from_srid=0)
+        buffer = _RowBuffer(conn, schema, srid, transform=transform)
 
         iterator = ifcopenshell.geom.iterator(
             settings, ifc_file, _geometry_thread_count()

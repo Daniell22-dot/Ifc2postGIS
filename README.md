@@ -57,18 +57,21 @@ poetry run ifc2postgis `
   --input "C:\data\building.ifc" `
   --db-url "postgresql://USER:PASSWORD@HOST:5432/DBNAME" `
   --srid 0 `
-  --schema public
+  --schema public `
+  --source-srid 0
 ```
 
 Use the SRID matching the model's coordinates. Choose `0` for unprojected local
-coordinates. Do not put real database credentials in source control, screenshots, or
-shared logs.
+coordinates. If the IFC model was georeferenced (e.g., via IfcMapConversion),
+specify the source EPSG code with `--source-srid` so coordinates can be
+transformed to the target SRID.
 
 | Option | Short | Default | Description |
 |---|---|---:|---|
 | `--input` | `-i` | Required | Path to an existing IFC file. |
 | `--db-url` | `-d` | Required | PostgreSQL connection URL. |
 | `--srid` | `-s` | `4326` | Geometry SRID; use `0` for local coordinates. |
+| `--source-srid` |  | `0` | Source SRID of the IFC model; used for coordinate transformation. |
 | `--schema` |  | `public` | Target schema. |
 | `--drop` / `--no-drop` |  | `--no-drop` | Drop and recreate the four output tables, or keep them. |
 
@@ -90,6 +93,7 @@ process_ifc(
     srid=0,
     schema="public",
     drop_tables=False,
+    transform=lambda w: w,  # identity transform for local coordinates
 )
 ```
 

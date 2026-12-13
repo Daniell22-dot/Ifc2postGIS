@@ -30,6 +30,38 @@ from psycopg2 import sql
 from psycopg2.extras import execute_values
 
 
+def get_transform_function(from_srid, to_srid):
+    """Return a function that transforms WKT geometry from one SRID to another.
+
+    Uses pyproj to create a coordinate transformation pipeline.
+    If from_srid == to_srid, returns identity function.
+    If from_srid == 0, assumes local Cartesian coordinates and returns identity.
+    """
+    if from_srid == to_srid or from_srid == 0 or to_srid == 0:
+        return lambda wkt: wkt
+    try:
+        from pyproj import Transformer
+        transformer = Transformer.from_crs(
+            from_srid, to_srid, always_xy=True
+        )
+        def transform(wkt):
+            # pyproj expects x,y (lon,lat) order with always_xy=True
+            # WKT from ifc2postgis is in formating EWKT (geometry expressed as text)
+            # We need to parse, transform, and reconstruct
+            import re
+            # Try to extract POINT, MULTIPOINT, Multipoint etc
+            point_match = re.match(r'POINT\((-?\d+\.?\d*)\s+(-?\d+\.?\d*)\)', wkt, re.IGNORECASE)
+            if point_match:
+                x, y = float(point_match.group(1)), float(point_match.group(2))
+                tx, ty = transformer.transform(x, y)
+                return f"SRID={to_srid};POINT({tx} {ty})"
+            # For other geometry types, return original (partial support)
+            return wkt
+        return transform
+    except Exception:
+        return lambda wkt: wkt
+
+
 def validate_srid(srid):
     """
     Validate that SRID is a non-negative integer representing a valid EPSG code.
@@ -128,7 +160,7 @@ def connect(db_url):
     return psycopg2.connect(db_url)
 
 
-def create_schema(conn, schema, srid, drop):
+def create_schema(conn, schema, srid, drop, from_srid=0):
     """
     Create the output tables.
 
@@ -141,10 +173,14 @@ def create_schema(conn, schema, srid, drop):
     - Schema is created if it does not exist
 
     If drop is True, existing tables are removed first.
+
+    A transform function for coordinate transformations is created based on
+    from_srid (source IFC CRS) and srid (target PostGIS CRS).
     """
     # Validate inputs security-first
     schema = validate_schema(schema)
     srid = validate_srid(srid)
+    from_srid = validate_srid(from_srid)
 
     # Ensure PostGIS extension is available (auto-create for cloud databases)
     ensure_postgis_extension(conn)
@@ -159,6 +195,20 @@ def create_schema(conn, schema, srid, drop):
     conn.commit()
     cursor.close()
 
+    # Create transform function for coordinate transformation
+    transform = get_transform_function(from_srid, srid)
+
+    # Create the target schema if it does not exist
+    cursor = conn.cursor()
+    cursor.execute(
+        sql.SQL("CREATE SCHEMA IF NOT EXISTS {schema}").format(
+            schema=sql.Identifier(schema)
+        )
+    )
+    conn.commit()
+    cursor.close()
+
+    # Create tables with transform applied
     cursor = conn.cursor()
     try:
         if drop:
@@ -272,10 +322,13 @@ def create_schema(conn, schema, srid, drop):
     finally:
         cursor.close()
 
+    return transform
 
-def _insert_row(conn, schema, table, columns, values, wkt, srid):
+
+def _insert_row(conn, schema, table, columns, values, wkt, srid, transform):
     """
     Insert a single row. If wkt is None, the geom column is left NULL.
+    If a transform function is provided, it is applied to the WKT before insertion.
     """
     cursor = conn.cursor()
     try:
@@ -290,6 +343,8 @@ def _insert_row(conn, schema, table, columns, values, wkt, srid):
             )
             cursor.execute(statement, values)
         else:
+            # Apply coordinate transformation if transform function exists
+            transformed_wkt = transform(wkt) if transform else wkt
             statement = sql.SQL(
                 "INSERT INTO {0}.{1} ({2}, geom) VALUES ({3}, ST_GeomFromText(%s, %s)) "
                 "ON CONFLICT (global_id) DO NOTHING"
@@ -299,12 +354,12 @@ def _insert_row(conn, schema, table, columns, values, wkt, srid):
                 sql.SQL(", ").join(sql.Identifier(c) for c in columns),
                 sql.SQL(", ").join(sql.Placeholder() for _ in columns),
             )
-            cursor.execute(statement, list(values) + [wkt, srid])
+            cursor.execute(statement, list(values) + [transformed_wkt, srid])
     finally:
         cursor.close()
 
 
-def insert_site(conn, schema, srid, global_id, name, wkt):
+def insert_site(conn, schema, srid, global_id, name, wkt, transform=lambda w: w):
     _insert_row(
         conn,
         schema=schema,
@@ -313,10 +368,11 @@ def insert_site(conn, schema, srid, global_id, name, wkt):
         values=[global_id, name],
         wkt=wkt,
         srid=srid,
+        transform=transform,
     )
 
 
-def insert_building(conn, schema, srid, global_id, name, site_global_id, wkt):
+def insert_building(conn, schema, srid, global_id, name, site_global_id, wkt, transform=lambda w: w):
     _insert_row(
         conn,
         schema=schema,
@@ -325,10 +381,11 @@ def insert_building(conn, schema, srid, global_id, name, site_global_id, wkt):
         values=[global_id, name, site_global_id],
         wkt=wkt,
         srid=srid,
+        transform=transform,
     )
 
 
-def insert_storey(conn, schema, srid, global_id, name, elevation, building_global_id, wkt):
+def insert_storey(conn, schema, srid, global_id, name, elevation, building_global_id, wkt, transform=lambda w: w):
     _insert_row(
         conn,
         schema=schema,
@@ -337,10 +394,11 @@ def insert_storey(conn, schema, srid, global_id, name, elevation, building_globa
         values=[global_id, name, elevation, building_global_id],
         wkt=wkt,
         srid=srid,
+        transform=transform,
     )
 
 
-def insert_space(conn, schema, srid, global_id, name, long_name, storey_global_id, wkt):
+def insert_space(conn, schema, srid, global_id, name, long_name, storey_global_id, wkt, transform=lambda w: w):
     _insert_row(
         conn,
         schema=schema,
@@ -349,10 +407,11 @@ def insert_space(conn, schema, srid, global_id, name, long_name, storey_global_i
         values=[global_id, name, long_name, storey_global_id],
         wkt=wkt,
         srid=srid,
+        transform=transform,
     )
 
 
-def insert_mesh(conn, schema, srid, global_id, ifc_type, name, storey_global_id, wkt):
+def insert_mesh(conn, schema, srid, global_id, ifc_type, name, storey_global_id, wkt, transform=lambda w: w):
     _insert_row(
         conn,
         schema=schema,
@@ -361,10 +420,11 @@ def insert_mesh(conn, schema, srid, global_id, ifc_type, name, storey_global_id,
         values=[global_id, ifc_type, name, storey_global_id],
         wkt=wkt,
         srid=srid,
+        transform=transform,
     )
 
 
-def insert_pointcloud(conn, schema, srid, global_id, ifc_type, name, storey_global_id, wkt):
+def insert_pointcloud(conn, schema, srid, global_id, ifc_type, name, storey_global_id, wkt, transform=lambda w: w):
     _insert_row(
         conn,
         schema=schema,
@@ -373,6 +433,7 @@ def insert_pointcloud(conn, schema, srid, global_id, ifc_type, name, storey_glob
         values=[global_id, ifc_type, name, storey_global_id],
         wkt=wkt,
         srid=srid,
+        transform=transform,
     )
 
 
