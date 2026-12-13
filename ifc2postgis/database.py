@@ -285,7 +285,7 @@ def create_schema(conn, schema, srid, drop, from_srid=0):
     cursor.close()
 
     # Create transform function for coordinate transformation
-    transform = get_transform_function(from_srid, srid)
+    transform = get_transform_function(from_srid, srid, rotation_angle=0)
 
     # Create the target schema if it does not exist
     cursor = conn.cursor()
@@ -315,6 +315,7 @@ def create_schema(conn, schema, srid, drop, from_srid=0):
                     )
                 )
 
+        # Hierarchy tables
         cursor.execute(
             sql.SQL(
                 """
@@ -342,6 +343,7 @@ def create_schema(conn, schema, srid, drop, from_srid=0):
             ).format(schema=sql.Identifier(schema), srid=sql.Literal(srid))
         )
 
+        # Enhanced with facility management fields
         cursor.execute(
             sql.SQL(
                 """
@@ -357,6 +359,7 @@ def create_schema(conn, schema, srid, drop, from_srid=0):
             ).format(schema=sql.Identifier(schema), srid=sql.Literal(srid))
         )
 
+        # Enhanced with facility management fields: room_type, asset_tag
         cursor.execute(
             sql.SQL(
                 """
@@ -366,6 +369,8 @@ def create_schema(conn, schema, srid, drop, from_srid=0):
                     name TEXT,
                     long_name TEXT,
                     storey_global_id TEXT,
+                    room_type TEXT,
+                    asset_tag TEXT,
                     geom public.geometry(MultiPointZ, {srid})
                 )
                 """
@@ -399,6 +404,27 @@ def create_schema(conn, schema, srid, drop, from_srid=0):
                     name TEXT,
                     storey_global_id TEXT,
                     geom public.geometry(MultiPointZ, {srid})
+                )
+                """
+            ).format(schema=sql.Identifier(schema), srid=sql.Literal(srid))
+        )
+
+        # New table: facility assets (windows, doors, elevators, stairs)
+        cursor.execute(
+            sql.SQL(
+                """
+                CREATE TABLE IF NOT EXISTS {schema}.facility_assets (
+                    id SERIAL PRIMARY KEY,
+                    global_id TEXT UNIQUE NOT NULL,
+                    ifc_type TEXT,
+                    name TEXT,
+                    element_type TEXT,  -- 'window', 'door', 'elevator', 'stair', etc.
+                    room_global_id TEXT,
+                    floor_area DOUBLE PRECISION,
+                    orientation_angle DOUBLE PRECISION,  -- degrees from north
+                    asset_tag TEXT,
+                    maintenance_schedule TEXT,
+                    geom public.geometry(Point, {srid})
                 )
                 """
             ).format(schema=sql.Identifier(schema), srid=sql.Literal(srid))
@@ -448,13 +474,13 @@ def _insert_row(conn, schema, table, columns, values, wkt, srid, transform):
         cursor.close()
 
 
-def insert_site(conn, schema, srid, global_id, name, wkt, transform=lambda w: w):
+def insert_site(conn, schema, srid, global_id, name, asset_tag=None, wkt=None, transform=lambda w: w):
     _insert_row(
         conn,
         schema=schema,
         table="ifc_site",
-        columns=["global_id", "name"],
-        values=[global_id, name],
+        columns=["global_id", "name", "asset_tag"],
+        values=[global_id, name, asset_tag],
         wkt=wkt,
         srid=srid,
         transform=transform,
@@ -487,13 +513,13 @@ def insert_storey(conn, schema, srid, global_id, name, elevation, building_globa
     )
 
 
-def insert_space(conn, schema, srid, global_id, name, long_name, storey_global_id, wkt, transform=lambda w: w):
+def insert_space(conn, schema, srid, global_id, name, long_name, storey_global_id, room_type=None, asset_tag=None, wkt=None, transform=lambda w: w):
     _insert_row(
         conn,
         schema=schema,
         table="ifc_space",
-        columns=["global_id", "name", "long_name", "storey_global_id"],
-        values=[global_id, name, long_name, storey_global_id],
+        columns=["global_id", "name", "long_name", "storey_global_id", "room_type", "asset_tag"],
+        values=[global_id, name, long_name, storey_global_id, room_type, asset_tag],
         wkt=wkt,
         srid=srid,
         transform=transform,
@@ -521,6 +547,19 @@ def insert_pointcloud(conn, schema, srid, global_id, ifc_type, name, storey_glob
         columns=["global_id", "ifc_type", "name", "storey_global_id"],
         values=[global_id, ifc_type, name, storey_global_id],
         wkt=wkt,
+        srid=srid,
+        transform=transform,
+    )
+
+
+def insert_facility_assets(conn, schema, srid, global_id, ifc_type, name, element_type, room_global_id, floor_area, orientation_angle, asset_tag, maintenance_schedule, geom_wkt, transform=lambda w: w):
+    _insert_row(
+        conn,
+        schema=schema,
+        table="facility_assets",
+        columns=["global_id", "ifc_type", "name", "element_type", "room_global_id", "floor_area", "orientation_angle", "asset_tag", "maintenance_schedule", "geom"],
+        values=[global_id, ifc_type, name, element_type, room_global_id, floor_area, orientation_angle, asset_tag, maintenance_schedule, geom_wkt],
+        wkt=geom_wkt,
         srid=srid,
         transform=transform,
     )
