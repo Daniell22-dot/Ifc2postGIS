@@ -230,9 +230,9 @@ SPATIAL_TABLES = {
         "ifc_storey",
         ["global_id", "name", "elevation", "building_global_id"],
     ),
-    "IfcSpace": ("ifc_space", ["global_id", "name", "long_name", "storey_global_id"]),
+    "IfcSpace": ("ifc_space", ["global_id", "name", "long_name", "storey_global_id", "room_type", "asset_tag"]),
+    "IfcCorridor": ("ifc_space", ["global_id", "name", "long_name", "storey_global_id", "room_type", "asset_tag"]),
 }
-
 MESH_TABLE = ("ifc_mesh", ["global_id", "ifc_type", "name", "storey_global_id"])
 POINTCLOUD_TABLE = (
     "ifc_pointcloud",
@@ -270,12 +270,32 @@ def _spatial_row(product, points_wkt):
             points_wkt,
         ]
     elif ifc_type == "IfcSpace":
+        # Extract room_type and asset_tag if available
+        room_type = getattr(product, "RoomType", None) or ""
+        asset_tag = getattr(product, "AssetTag", None) or ""
+        long_name = getattr(product, "LongName", "") or ""
         values = [
             global_id,
             product.Name or "",
-            getattr(product, "LongName", "") or "",
+            long_name,
             find_parent_global_id(product),
             points_wkt,
+            room_type,
+            asset_tag,
+        ]
+    elif ifc_type == "IfcCorridor":
+        # Corridors use the same table structure as spaces
+        room_type = getattr(product, "RoomType", None) or ""
+        asset_tag = getattr(product, "AssetTag", None) or ""
+        long_name = getattr(product, "LongName", "") or ""
+        values = [
+            global_id,
+            product.Name or "",
+            long_name,
+            find_parent_global_id(product),
+            points_wkt,
+            room_type,
+            asset_tag,
         ]
     else:
         return None
