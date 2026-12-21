@@ -13,20 +13,18 @@ from qgis.gui import QgsProjectionSelectionWidget
 from qgis.PyQt.QtCore import Qt
 from qgis.PyQt.QtWidgets import (
     QCheckBox,
-    QDialogButtonBox,
-    QGroupBox,
+    QComboBox,
     QDialog,
+    QDialogButtonBox,
     QFileDialog,
+    QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QTextEdit,
     QVBoxLayout,
-    QComboBox,
-    QDialog,
-    QVBoxLayout,
-    QLabel,
 )
 from .zoning import analyze_spaces
 

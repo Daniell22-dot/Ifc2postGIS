@@ -28,6 +28,7 @@ from .database import (
     connect,
     create_schema,
     bulk_insert,
+    get_transform_function,
 )
 
 
@@ -240,10 +241,13 @@ POINTCLOUD_TABLE = (
 )
 
 
-def _spatial_row(product, points_wkt):
+def _spatial_row(product, points_wkt, room_type=None, asset_tag=None):
     """
     Build ``(table, columns, values)`` for one spatial-hierarchy element,
     or None when the element has no GlobalId.
+
+    ``values`` contains the non-geometry columns followed by the geometry
+    WKT, which is the layout expected by :class:`_RowBuffer`.
     """
     global_id = getattr(product, "GlobalId", None)
     if not global_id:
@@ -269,33 +273,17 @@ def _spatial_row(product, points_wkt):
             find_parent_global_id(product),
             points_wkt,
         ]
-    elif ifc_type == "IfcSpace":
-        # Extract room_type and asset_tag if available
-        room_type = getattr(product, "RoomType", None) or ""
-        asset_tag = getattr(product, "AssetTag", None) or ""
-        long_name = getattr(product, "LongName", "") or ""
+    elif ifc_type in ("IfcSpace", "IfcCorridor"):
+        effective_room_type = room_type or getattr(product, "RoomType", None) or ""
+        effective_asset_tag = asset_tag or getattr(product, "AssetTag", None) or ""
         values = [
             global_id,
             product.Name or "",
-            long_name,
+            getattr(product, "LongName", "") or "",
             find_parent_global_id(product),
+            effective_room_type,
+            effective_asset_tag,
             points_wkt,
-            room_type,
-            asset_tag,
-        ]
-    elif ifc_type == "IfcCorridor":
-        # Corridors use the same table structure as spaces
-        room_type = getattr(product, "RoomType", None) or ""
-        asset_tag = getattr(product, "AssetTag", None) or ""
-        long_name = getattr(product, "LongName", "") or ""
-        values = [
-            global_id,
-            product.Name or "",
-            long_name,
-            find_parent_global_id(product),
-            points_wkt,
-            room_type,
-            asset_tag,
         ]
     else:
         return None
@@ -347,8 +335,8 @@ class _RowBuffer:
             self._flush(table)
 
 
-def process_ifc(file_path, db_url, srid, schema, drop_tables, transform=lambda w: w,
-                room_type=None, asset_tag=None, is_corridor=False):
+def process_ifc(file_path, db_url, srid, schema, drop_tables, transform=None,
+                room_type=None, asset_tag=None, is_corridor=False, source_srid=0):
     """
     Read the IFC file, extract the spatial hierarchy and per-element
     geometry, and write rows to PostGIS.
@@ -373,11 +361,18 @@ def process_ifc(file_path, db_url, srid, schema, drop_tables, transform=lambda w
         schema: target schema name.
         drop_tables: if True, drop and recreate the tables first.
         transform: function that takes WKT string and returns transformed WKT.
-            Default is identity (no transformation).
+            When omitted, one is built from ``source_srid`` and ``srid``.
         room_type: room classification string.
         asset_tag: asset tracking identifier string.
-        is_corridor: if True, model elements are corridors.
+        is_corridor: if True, room_type defaults to "Corridor".
+        source_srid: SRID of the source IFC coordinates. Used only when no
+            explicit ``transform`` is supplied.
     """
+    if transform is None:
+        transform = get_transform_function(from_srid=source_srid, to_srid=srid)
+
+    effective_room_type = "Corridor" if is_corridor else room_type
+
     ifc_file = ifcopenshell.open(file_path)
     settings = build_geometry_settings()
     conn = connect(db_url)
@@ -392,7 +387,9 @@ def process_ifc(file_path, db_url, srid, schema, drop_tables, transform=lambda w
     seen_spatial = set()
 
     try:
-        create_schema(conn, schema=schema, srid=srid, drop=drop_tables, from_srid=0)
+        create_schema(
+            conn, schema=schema, srid=srid, drop=drop_tables, from_srid=source_srid
+        )
         buffer = _RowBuffer(conn, schema, srid, transform=transform)
 
         iterator = ifcopenshell.geom.iterator(
@@ -423,7 +420,12 @@ def process_ifc(file_path, db_url, srid, schema, drop_tables, transform=lambda w
                         # Spatial hierarchy tables use the vertex cloud.
                         if ifc_type in spatial_types:
                             seen_spatial.add(global_id)
-                            spatial = _spatial_row(product, points_wkt)
+                            spatial = _spatial_row(
+                                product,
+                                points_wkt,
+                                room_type=effective_room_type,
+                                asset_tag=asset_tag,
+                            )
                             if spatial is not None:
                                 buffer.add(*spatial)
 
@@ -460,7 +462,12 @@ def process_ifc(file_path, db_url, srid, schema, drop_tables, transform=lambda w
                 global_id = getattr(product, "GlobalId", None)
                 if not global_id or global_id in seen_spatial:
                     continue
-                spatial = _spatial_row(product, None)
+                spatial = _spatial_row(
+                    product,
+                    None,
+                    room_type=effective_room_type,
+                    asset_tag=asset_tag,
+                )
                 if spatial is not None:
                     buffer.add(*spatial)
 
