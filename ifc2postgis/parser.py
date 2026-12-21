@@ -440,8 +440,12 @@ def process_ifc(file_path, db_url, srid, schema, drop_tables, transform=None,
                         verts = geometry.verts
                         faces = getattr(geometry, "faces", None)
 
-                        points_wkt = verts_to_multipoint_wkt(verts)
-                        mesh_wkt = verts_faces_to_multipolygon_wkt(verts, faces)
+                        points_wkt = verts_to_multipoint_wkt(
+                            verts, transform=geo_transform
+                        )
+                        mesh_wkt = verts_faces_to_multipolygon_wkt(
+                            verts, faces, transform=geo_transform
+                        )
 
                         ifc_type = product.is_a()
                         global_id = product.GlobalId
