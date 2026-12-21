@@ -30,6 +30,7 @@ from .database import (
     bulk_insert,
     get_transform_function,
 )
+from .transform import RigidTransform
 
 
 def build_geometry_settings():
@@ -62,7 +63,7 @@ def _fmt(value):
     return text
 
 
-def verts_to_multipoint_wkt(verts, unique=True):
+def verts_to_multipoint_wkt(verts, unique=True, transform=None):
     """
     Convert a flat IfcOpenShell vertex buffer (x, y, z, x, y, z, ...) into
     a ``MULTIPOINT Z`` WKT string.
@@ -71,6 +72,7 @@ def verts_to_multipoint_wkt(verts, unique=True):
         verts: flat sequence of coordinates.
         unique: when True, duplicate vertices are removed (a triangulated
                 mesh repeats most vertices, so this keeps point clouds small).
+        transform: optional rigid transform with an ``apply(x, y, z)`` method.
 
     Returns:
         A ``MULTIPOINT Z`` WKT string, or None when there are no vertices.
@@ -82,6 +84,8 @@ def verts_to_multipoint_wkt(verts, unique=True):
     points = []
     for i in range(0, len(verts) - 2, 3):
         x, y, z = verts[i], verts[i + 1], verts[i + 2]
+        if transform is not None:
+            x, y, z = transform.apply(x, y, z)
         if unique:
             key = (x, y, z)
             if key in seen:
@@ -94,7 +98,7 @@ def verts_to_multipoint_wkt(verts, unique=True):
     return "MULTIPOINT Z ({0})".format(", ".join(points))
 
 
-def verts_faces_to_multipolygon_wkt(verts, faces):
+def verts_faces_to_multipolygon_wkt(verts, faces, transform=None):
     """
     Convert IfcOpenShell vertex and triangle-index buffers into a
     ``MULTIPOLYGON Z`` WKT string.
@@ -102,6 +106,11 @@ def verts_faces_to_multipolygon_wkt(verts, faces):
     ``faces`` is a flat list of triangle vertex indices (i, j, k, i, j, k,
     ...). Each triangle becomes one closed polygon so the result is a valid
     surface mesh that QGIS can render and that PostGIS can store.
+
+    Parameters:
+        verts: flat vertex buffer.
+        faces: flat triangle-index buffer.
+        transform: optional rigid transform with an ``apply(x, y, z)`` method.
 
     Returns:
         A ``MULTIPOLYGON Z`` WKT string, or None when no usable triangles
@@ -112,6 +121,16 @@ def verts_faces_to_multipolygon_wkt(verts, faces):
 
     vertex_count = len(verts) // 3
     polygons = []
+    cache = {}
+
+    def transformed(index):
+        if index not in cache:
+            base = index * 3
+            x, y, z = verts[base], verts[base + 1], verts[base + 2]
+            if transform is not None:
+                x, y, z = transform.apply(x, y, z)
+            cache[index] = "{0} {1} {2}".format(_fmt(x), _fmt(y), _fmt(z))
+        return cache[index]
 
     for i in range(0, len(faces) - 2, 3):
         a, b, c = faces[i], faces[i + 1], faces[i + 2]
@@ -120,16 +139,7 @@ def verts_faces_to_multipolygon_wkt(verts, faces):
         if a == b or b == c or a == c:
             continue
 
-        def point(index):
-            base = index * 3
-            return "{0} {1} {2}".format(
-                _fmt(verts[base]),
-                _fmt(verts[base + 1]),
-                _fmt(verts[base + 2]),
-            )
-
-        pa, pb, pc = point(a), point(b), point(c)
-        # Repeat the first point to close the ring.
+        pa, pb, pc = transformed(a), transformed(b), transformed(c)
         polygons.append("(({0}, {1}, {2}, {0}))".format(pa, pb, pc))
 
     if not polygons:
