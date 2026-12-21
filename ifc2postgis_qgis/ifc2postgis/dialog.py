@@ -58,7 +58,7 @@ class Ifc2postgisDialog(QDialog):
         self.db_url_input = QLineEdit()
         self.db_url_input.setPlaceholderText(
             u"PostgreSQL connection URL\n"
-            u"# For Neon: postgresql://ep_user@ep-name.region.aws.neon.tech:5432/dbname?sslmode=require"
+            u"postgresql://USER:PASSWORD@HOST:5432/DBNAME?sslmode=require"
         )
 
         layout.addWidget(self.db_url_label)

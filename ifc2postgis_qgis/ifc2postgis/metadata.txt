@@ -15,7 +15,7 @@ about=The plugin makes BIM data usable as spatial data without leaving QGIS.
     ifc_pointcloud for the vertex cloud of every element.
     An optional room analysis groups spaces by their IFC name and shows the totals in the dialog.
     Choose an EPSG CRS for georeferenced models or local coordinates (SRID 0) for unprojected models.
-version=0.2.0
+version=0.1.1
 author=Daniel Manyasa
 email=manyasadaniel630@gmail.com
 homepage=https://github.com/Daniell22-dot/Ifc2postGIS
