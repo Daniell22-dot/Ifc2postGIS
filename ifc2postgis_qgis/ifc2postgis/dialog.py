@@ -402,12 +402,13 @@ class Ifc2postgisDialog(QDialog):
             )
             return
 
-        if self.geo_source_wkts:
-            wkts = self.geo_source_wkts
+        if self.geo_source_wkts or self.geo_source_mesh_wkts:
+            points_wkts = self.geo_source_wkts
+            mesh_wkts = self.geo_source_mesh_wkts
         else:
-            layer = self.pointcloud_layer
-            if layer is None or not layer.isValid():
-                layer = next(
+            points_layer = self.pointcloud_layer
+            if points_layer is None or not points_layer.isValid():
+                points_layer = next(
                     (
                         item
                         for item in self.loaded_layers
@@ -415,7 +416,19 @@ class Ifc2postgisDialog(QDialog):
                     ),
                     None,
                 )
-            if layer is None or not layer.isValid():
+            mesh_layer = self.mesh_layer
+            if mesh_layer is None or not mesh_layer.isValid():
+                mesh_layer = next(
+                    (
+                        item
+                        for item in self.loaded_layers
+                        if item.name() == u"IFC 3D Model (Mesh)"
+                    ),
+                    None,
+                )
+            if (points_layer is None or not points_layer.isValid()) and (
+                mesh_layer is None or not mesh_layer.isValid()
+            ):
                 QMessageBox.information(
                     self,
                     u"Georeferencing",
@@ -423,52 +436,52 @@ class Ifc2postgisDialog(QDialog):
                 )
                 return
 
-            wkts = []
-            for feature in layer.getFeatures():
-                geometry = feature.geometry()
-                if geometry is None or geometry.isEmpty():
-                    continue
-                wkt = geometry.asWkt(6)
-                if wkt:
-                    wkts.append(wkt)
-
-            if not wkts:
+            points_wkts = self._collect_geo_layer_wkts(points_layer)
+            mesh_wkts = self._collect_geo_layer_wkts(mesh_layer)
+            if not points_wkts and not mesh_wkts:
                 QMessageBox.warning(
                     self,
                     u"Georeferencing",
-                    u"The point cloud layer has no geometry to preview.",
+                    u"The point cloud and 3D model layers have no geometry to preview.",
                 )
                 return
 
-            self.geo_source_wkts = wkts
-        self.geo_transform = RigidTransform()
-        self._clear_geo_preview_layer()
+            self.geo_source_wkts = points_wkts
+            self.geo_source_mesh_wkts = mesh_wkts
 
-        preview = QgsVectorLayer(
-            u"MultiPointZ?crs=EPSG:{0}".format(srid),
-            u"IFC Georeference Preview",
-            u"memory",
+        self.geo_transform = RigidTransform()
+        self._clear_geo_preview_layers()
+
+        preview_points = self._create_geo_preview_layer(
+            u"MultiPointZ", u"IFC Georeference Point Cloud", srid
         )
-        if not preview.isValid():
-            preview = QgsVectorLayer(
-                u"MultiPoint?crs=EPSG:{0}".format(srid),
-                u"IFC Georeference Preview",
-                u"memory",
-            )
-        if not preview.isValid():
+        preview_mesh = self._create_geo_preview_layer(
+            u"MultiPolygonZ", u"IFC Georeference 3D Model", srid
+        )
+        if preview_points is None and preview_mesh is None:
             QMessageBox.warning(
                 self,
                 u"Georeferencing",
-                u"QGIS could not create a memory preview layer.",
+                u"QGIS could not create the georeferencing preview layers.",
             )
             return
 
-        QgsProject.instance().addMapLayer(preview)
-        self.geo_preview_layer = preview
+        for layer in (preview_points, preview_mesh):
+            if layer is not None:
+                QgsProject.instance().addMapLayer(layer)
+        self.geo_preview_points_layer = preview_points
+        self.geo_preview_mesh_layer = preview_mesh
         self._rebuild_geo_preview()
 
-        extent = preview.extent()
-        if not extent.isEmpty():
+        extent = None
+        for layer in (preview_points, preview_mesh):
+            if layer is None or layer.extent().isEmpty():
+                continue
+            if extent is None:
+                extent = layer.extent()
+            else:
+                extent.combineExtentWith(layer.extent())
+        if extent is not None:
             center = extent.center()
             self.geo_pivot = (center.x(), center.y(), 0.0)
         else:
@@ -478,19 +491,49 @@ class Ifc2postgisDialog(QDialog):
         self._sync_geo_fields()
         self._set_geo_buttons_enabled(True)
         self.georef_status_label.setText(
-            u"Preview ready. Drag to move/rotate, or edit dx/dy/dz/rot/scale."
+            u"Preview ready: {0} point features, {1} mesh features. "
+            u"Drag to move/rotate, or edit dx/dy/dz/rot/scale.".format(
+                len(points_wkts), len(mesh_wkts)
+            )
         )
 
-    def _clear_geo_preview_layer(self):
-        if self.geo_preview_layer is not None:
+    def _collect_geo_layer_wkts(self, layer):
+        if layer is None or not layer.isValid():
+            return []
+        wkts = []
+        for feature in layer.getFeatures():
+            geometry = feature.geometry()
+            if geometry is None or geometry.isEmpty():
+                continue
+            wkt = geometry.asWkt(6)
+            if wkt:
+                wkts.append(wkt)
+        return wkts
+
+    def _create_geo_preview_layer(self, geometry_type, title, srid):
+        layer = QgsVectorLayer(
+            u"{0}?crs=EPSG:{1}".format(geometry_type, srid), title, u"memory"
+        )
+        if not layer.isValid() and geometry_type.endswith(u"Z"):
+            layer = QgsVectorLayer(
+                u"{0}?crs=EPSG:{1}".format(geometry_type[:-1], srid),
+                title,
+                u"memory",
+            )
+        return layer if layer.isValid() else None
+
+    def _clear_geo_preview_layers(self):
+        for layer in (self.geo_preview_points_layer, self.geo_preview_mesh_layer):
+            if layer is None:
+                continue
             try:
-                QgsProject.instance().removeMapLayer(self.geo_preview_layer.id())
+                QgsProject.instance().removeMapLayer(layer.id())
             except Exception:
                 pass
-        self.geo_preview_layer = None
+        self.geo_preview_points_layer = None
+        self.geo_preview_mesh_layer = None
 
-    def _rebuild_geo_preview(self):
-        layer = self.geo_preview_layer
+    def _fill_geo_preview_layer(self, layer, wkts):
         if layer is None or not layer.isValid():
             return
 
@@ -500,7 +543,7 @@ class Ifc2postgisDialog(QDialog):
             provider.deleteFeatures(feature_ids)
 
         features = []
-        for wkt in self.geo_source_wkts:
+        for wkt in wkts:
             transformed_wkt = self.geo_transform.transform_wkt(wkt)
             geometry = QgsGeometry.fromWkt(transformed_wkt)
             if geometry is None or geometry.isNull():
@@ -513,6 +556,14 @@ class Ifc2postgisDialog(QDialog):
             provider.addFeatures(features)
         layer.updateExtents()
         layer.triggerRepaint()
+
+    def _rebuild_geo_preview(self):
+        self._fill_geo_preview_layer(
+            self.geo_preview_points_layer, self.geo_source_wkts
+        )
+        self._fill_geo_preview_layer(
+            self.geo_preview_mesh_layer, self.geo_source_mesh_wkts
+        )
 
     def start_geo_move(self):
         if self.geo_preview_layer is None:
@@ -592,8 +643,9 @@ class Ifc2postgisDialog(QDialog):
 
     def clear_georeferencing(self):
         self._restore_map_tool()
-        self._clear_geo_preview_layer()
+        self._clear_geo_preview_layers()
         self.geo_source_wkts = []
+        self.geo_source_mesh_wkts = []
         self.geo_transform = RigidTransform()
         self._sync_geo_fields()
         self._set_geo_buttons_enabled(False)
