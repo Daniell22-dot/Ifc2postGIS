@@ -322,7 +322,7 @@ class Ifc2postgisDialog(QDialog):
             self.geo_scale_spin.setValue(transform.scale)
         finally:
             self.syncing_geo_fields = False
-        if self.geo_source_wkts:
+        if self.geo_source_wkts or self.geo_source_mesh_wkts:
             self.georef_status_label.setText(
                 u"dx={0} dy={1} dz={2} rot={3} scale={4}".format(
                     transform.dx,
