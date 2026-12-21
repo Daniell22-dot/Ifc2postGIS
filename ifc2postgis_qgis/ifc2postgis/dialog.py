@@ -572,6 +572,7 @@ class Ifc2postgisDialog(QDialog):
             self, u"Select IFC File", u"", u"IFC Files (*.ifc *.ifc.zip)")
         if file_path:
             self.ifc_file_input.setText(file_path)
+            self.clear_georeferencing()
 
     def _load_process_ifc(self):
         """Return the converter bundled with the plugin.
@@ -859,7 +860,7 @@ class Ifc2postgisDialog(QDialog):
             )
         )
 
-        # Re-run conversion with the new CRS.
+        self.clear_georeferencing()
         self.run_conversion()
 
     def load_into_qgis(self, db_url):
