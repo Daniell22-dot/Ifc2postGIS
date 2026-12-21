@@ -399,42 +399,45 @@ class Ifc2postgisDialog(QDialog):
             )
             return
 
-        layer = self.pointcloud_layer
-        if layer is None or not layer.isValid():
-            layer = next(
-                (
-                    item
-                    for item in self.loaded_layers
-                    if item.name() == u"IFC Point Cloud"
-                ),
-                None,
-            )
-        if layer is None or not layer.isValid():
-            QMessageBox.information(
-                self,
-                u"Georeferencing",
-                u"Convert the IFC file first, then start georeferencing.",
-            )
-            return
+        if self.geo_source_wkts:
+            wkts = self.geo_source_wkts
+        else:
+            layer = self.pointcloud_layer
+            if layer is None or not layer.isValid():
+                layer = next(
+                    (
+                        item
+                        for item in self.loaded_layers
+                        if item.name() == u"IFC Point Cloud"
+                    ),
+                    None,
+                )
+            if layer is None or not layer.isValid():
+                QMessageBox.information(
+                    self,
+                    u"Georeferencing",
+                    u"Convert the IFC file first, then start georeferencing.",
+                )
+                return
 
-        wkts = []
-        for feature in layer.getFeatures():
-            geometry = feature.geometry()
-            if geometry is None or geometry.isEmpty():
-                continue
-            wkt = geometry.asWkt(6)
-            if wkt:
-                wkts.append(wkt)
+            wkts = []
+            for feature in layer.getFeatures():
+                geometry = feature.geometry()
+                if geometry is None or geometry.isEmpty():
+                    continue
+                wkt = geometry.asWkt(6)
+                if wkt:
+                    wkts.append(wkt)
 
-        if not wkts:
-            QMessageBox.warning(
-                self,
-                u"Georeferencing",
-                u"The point cloud layer has no geometry to preview.",
-            )
-            return
+            if not wkts:
+                QMessageBox.warning(
+                    self,
+                    u"Georeferencing",
+                    u"The point cloud layer has no geometry to preview.",
+                )
+                return
 
-        self.geo_source_wkts = wkts
+            self.geo_source_wkts = wkts
         self.geo_transform = RigidTransform()
         self._clear_geo_preview_layer()
 
