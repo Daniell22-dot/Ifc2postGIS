@@ -1,21 +1,25 @@
 # -*- coding: utf-8 -*-
 """Dialog for ifc2postgis-QGIS plugin."""
 
+import math
 from urllib.parse import parse_qsl, unquote, urlparse
 from qgis.core import (
     QgsApplication,
     QgsCoordinateReferenceSystem,
     QgsDataSourceUri,
+    QgsFeature,
+    QgsGeometry,
     QgsProject,
     QgsVectorLayer,
 )
-from qgis.gui import QgsProjectionSelectionWidget
+from qgis.gui import QgsMapToolEmitPoint, QgsProjectionSelectionWidget
 from qgis.PyQt.QtCore import Qt
 from qgis.PyQt.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QDoubleSpinBox,
     QFileDialog,
     QGroupBox,
     QHBoxLayout,
@@ -26,7 +30,61 @@ from qgis.PyQt.QtWidgets import (
     QTextEdit,
     QVBoxLayout,
 )
+from .core.transform import RigidTransform
 from .zoning import analyze_spaces
+
+
+class _GeoMoveTool(QgsMapToolEmitPoint):
+    def __init__(self, dialog, canvas):
+        super().__init__(canvas)
+        self.dialog = dialog
+        self.last_point = None
+
+    def canvasPressEvent(self, event):
+        self.last_point = event.mapPoint()
+
+    def canvasMoveEvent(self, event):
+        if self.last_point is None:
+            return
+        point = event.mapPoint()
+        self.dialog.geo_transform.dx += point.x() - self.last_point.x()
+        self.dialog.geo_transform.dy += point.y() - self.last_point.y()
+        self.last_point = point
+        self.dialog._geo_values_changed_from_tool()
+
+    def canvasReleaseEvent(self, event):
+        self.last_point = None
+        self.dialog._restore_map_tool()
+
+
+class _GeoRotateTool(QgsMapToolEmitPoint):
+    def __init__(self, dialog, canvas):
+        super().__init__(canvas)
+        self.dialog = dialog
+        self.pivot = None
+        self.start_angle = 0.0
+        self.start_rotation = 0.0
+
+    def canvasPressEvent(self, event):
+        self.pivot = self.dialog._geo_pivot_target()
+        point = event.mapPoint()
+        self.start_angle = math.atan2(
+            point.y() - self.pivot[1], point.x() - self.pivot[0]
+        )
+        self.start_rotation = self.dialog.geo_transform.rotation
+
+    def canvasMoveEvent(self, event):
+        if self.pivot is None:
+            return
+        point = event.mapPoint()
+        angle = math.atan2(point.y() - self.pivot[1], point.x() - self.pivot[0])
+        delta = math.degrees(angle - self.start_angle)
+        self.dialog.geo_transform.rotation = self.start_rotation + delta
+        self.dialog._geo_values_changed_from_tool()
+
+    def canvasReleaseEvent(self, event):
+        self.pivot = None
+        self.dialog._restore_map_tool()
 
 
 class Ifc2postgisDialog(QDialog):
@@ -36,7 +94,16 @@ class Ifc2postgisDialog(QDialog):
         super().__init__(parent)
         self.iface = iface
         self.setWindowTitle(u"IFC to PostGIS Conversion")
-        self.resize(560, 600)
+        self.resize(560, 760)
+        self.loaded_layers = []
+        self.pointcloud_layer = None
+        self.geo_transform = RigidTransform()
+        self.geo_source_wkts = []
+        self.geo_preview_layer = None
+        self.geo_pivot = (0.0, 0.0, 0.0)
+        self.geo_map_tool = None
+        self.previous_map_tool = None
+        self.syncing_geo_fields = False
         self.setupUi()
         self.bookmarks = self.load_bookmarks()
 
@@ -150,6 +217,68 @@ class Ifc2postgisDialog(QDialog):
         
         self.crs_group_box.setLayout(crs_layout)
         layout.addWidget(self.crs_group_box)
+
+        self.georef_group_box = QGroupBox(u"Georeferencing")
+        georef_layout = QVBoxLayout()
+
+        self.georef_status_label = QLabel(
+            u"Convert IFC first, then start georeferencing."
+        )
+        georef_layout.addWidget(self.georef_status_label)
+
+        geo_button_layout = QHBoxLayout()
+        self.geo_start_button = QPushButton(u"Start Preview")
+        self.geo_start_button.clicked.connect(self.start_georeferencing)
+        self.geo_move_button = QPushButton(u"Move (drag)")
+        self.geo_move_button.clicked.connect(self.start_geo_move)
+        self.geo_move_button.setEnabled(False)
+        self.geo_rotate_button = QPushButton(u"Rotate (drag)")
+        self.geo_rotate_button.clicked.connect(self.start_geo_rotate)
+        self.geo_rotate_button.setEnabled(False)
+        self.geo_reset_button = QPushButton(u"Reset")
+        self.geo_reset_button.clicked.connect(self.reset_georeferencing)
+        self.geo_reset_button.setEnabled(False)
+        geo_button_layout.addWidget(self.geo_start_button)
+        geo_button_layout.addWidget(self.geo_move_button)
+        geo_button_layout.addWidget(self.geo_rotate_button)
+        geo_button_layout.addWidget(self.geo_reset_button)
+        georef_layout.addLayout(geo_button_layout)
+
+        geo_fields_layout = QHBoxLayout()
+        self.geo_x_spin = self._build_geo_spin(-1e12, 1e12, 0.0)
+        self.geo_y_spin = self._build_geo_spin(-1e12, 1e12, 0.0)
+        self.geo_z_spin = self._build_geo_spin(-1e12, 1e12, 0.0)
+        self.geo_rotation_spin = self._build_geo_spin(-360.0, 360.0, 0.0)
+        self.geo_scale_spin = self._build_geo_spin(0.000001, 1000.0, 1.0)
+        for label, spin in (
+            (u"dx", self.geo_x_spin),
+            (u"dy", self.geo_y_spin),
+            (u"dz", self.geo_z_spin),
+            (u"rot", self.geo_rotation_spin),
+            (u"scale", self.geo_scale_spin),
+        ):
+            field_layout = QHBoxLayout()
+            field_layout.addWidget(QLabel(label))
+            field_layout.addWidget(spin)
+            geo_fields_layout.addLayout(field_layout)
+        georef_layout.addLayout(geo_fields_layout)
+
+        for spin in (
+            self.geo_x_spin,
+            self.geo_y_spin,
+            self.geo_z_spin,
+            self.geo_rotation_spin,
+            self.geo_scale_spin,
+        ):
+            spin.valueChanged.connect(self._geo_spin_changed)
+
+        self.geo_apply_button = QPushButton(u"Apply Georeferencing")
+        self.geo_apply_button.clicked.connect(self.apply_georeferencing)
+        self.geo_apply_button.setEnabled(False)
+        georef_layout.addWidget(self.geo_apply_button)
+
+        self.georef_group_box.setLayout(georef_layout)
+        layout.addWidget(self.georef_group_box)
 
         self.status_label = QLabel(u"")
         self.status_label.setAlignment(Qt.AlignTop)
