@@ -27,7 +27,7 @@ import re
 
 import psycopg2
 from psycopg2 import sql
-from psycopg2.extras import execute_values
+from psycopg2.extras import Json, execute_values
 
 
 def rotate_point(x, y, angle_degrees):
@@ -302,6 +302,7 @@ def create_schema(conn, schema, srid, drop, from_srid=0):
     try:
         if drop:
             for table in (
+                "ifc_elements",
                 "ifc_pointcloud",
                 "ifc_mesh",
                 "ifc_space",
