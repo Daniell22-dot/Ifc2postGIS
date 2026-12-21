@@ -183,24 +183,14 @@ class Ifc2postgisDialog(QDialog):
             self.ifc_file_input.setText(file_path)
 
     def _load_process_ifc(self):
-        """Return the ``process_ifc`` callable from the best source available.
+        """Return the converter bundled with the plugin.
 
-        The converter is bundled inside the plugin as ``.core``. When the
-        plugin is used from a clone of the repository the standalone
-        ``ifc2postgis`` package may also be installed, so that is used as a
-        fallback.
+        Always use the relative ``.core`` import so the plugin works no
+        matter which folder QGIS installs it into.
         """
-        try:
-            from .core.parser import process_ifc
+        from .core.parser import process_ifc
 
-            return process_ifc
-        except Exception as bundled_error:
-            try:
-                from ifc2postgis.parser import process_ifc
-
-                return process_ifc
-            except Exception:
-                raise ImportError(str(bundled_error))
+        return process_ifc
 
     def run_conversion(self):
         """Run the IFC to PostGIS conversion."""
@@ -383,7 +373,7 @@ u'pip', 'install', 'ifcopenshell==0.9.0.post1', 'psycopg2-binary'])".format(
             os.path.dirname(__file__), u"bookmarks.json"
         )
         with open(bookmarks_path, u"w", encoding=u"utf-8") as f:
-            json.dump(self.bookmarks, f, encoding=u"utf-8")
+            json.dump(self.bookmarks, f)
 
     def load_bookmarks(self):
         """Load bookmarks from a JSON file."""
