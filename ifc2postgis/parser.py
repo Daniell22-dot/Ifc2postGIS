@@ -23,6 +23,7 @@ import os
 import ifcopenshell
 import ifcopenshell.geom
 import ifcopenshell.util.element
+from psycopg2.extras import Json
 
 from .database import (
     connect,
