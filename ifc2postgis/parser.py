@@ -147,13 +147,14 @@ def verts_faces_to_multipolygon_wkt(verts, faces, transform=None):
     return "MULTIPOLYGON Z ({0})".format(", ".join(polygons))
 
 
-def element_geometry(element, settings):
+def element_geometry(element, settings, transform=None):
     """
     Extract both the mesh and the point cloud for a single IFC element.
 
     Parameters:
         element: IfcOpenShell element.
         settings: IfcOpenShell geometry settings.
+        transform: optional rigid transform applied before WKT generation.
 
     Returns:
         A dict with ``mesh`` and ``points`` WKT strings. Either value may be
@@ -173,12 +174,14 @@ def element_geometry(element, settings):
     verts = geometry.verts
     faces = getattr(geometry, "faces", None)
 
-    result["points"] = verts_to_multipoint_wkt(verts)
-    result["mesh"] = verts_faces_to_multipolygon_wkt(verts, faces)
+    result["points"] = verts_to_multipoint_wkt(verts, transform=transform)
+    result["mesh"] = verts_faces_to_multipolygon_wkt(
+        verts, faces, transform=transform
+    )
     return result
 
 
-def element_to_wkt(element, settings):
+def element_to_wkt(element, settings, transform=None):
     """
     Convert one IFC element into a ``MULTIPOINT Z`` WKT string.
 
@@ -189,7 +192,7 @@ def element_to_wkt(element, settings):
         A ``MULTIPOINT Z`` WKT string, or None if the element has no
         geometry representation.
     """
-    return element_geometry(element, settings)["points"]
+    return element_geometry(element, settings, transform=transform)["points"]
 
 
 def find_parent_global_id(element):
@@ -346,7 +349,8 @@ class _RowBuffer:
 
 
 def process_ifc(file_path, db_url, srid, schema, drop_tables, transform=None,
-                room_type=None, asset_tag=None, is_corridor=False, source_srid=0):
+                room_type=None, asset_tag=None, is_corridor=False, source_srid=0,
+                geo_transform=None):
     """
     Read the IFC file, extract the spatial hierarchy and per-element
     geometry, and write rows to PostGIS.
@@ -358,6 +362,10 @@ def process_ifc(file_path, db_url, srid, schema, drop_tables, transform=None,
     A transform function may be provided to convert geometry WKT from the
     IFC model's source CRS to the target PostGIS SRID. If no transform is
     provided (default identity), geometry is inserted as-is.
+
+    A ``geo_transform`` may be provided to translate, rotate and scale the
+    source vertices before WKT generation. It is typically a
+    :class:`~ifc2postgis.transform.RigidTransform` instance or its dict form.
 
     Additional parameters for facility management:
         room_type: room classification (office, conference, restroom, etc.)
@@ -376,10 +384,18 @@ def process_ifc(file_path, db_url, srid, schema, drop_tables, transform=None,
         asset_tag: asset tracking identifier string.
         is_corridor: if True, room_type defaults to "Corridor".
         source_srid: SRID of the source IFC coordinates. Used only when no
-            explicit ``transform`` is supplied.
+            explicit ``transform`` or ``geo_transform`` is supplied.
+        geo_transform: rigid transform applied to source vertices.
     """
-    if transform is None:
-        transform = get_transform_function(from_srid=source_srid, to_srid=srid)
+    if geo_transform is not None:
+        geo_transform = RigidTransform.from_dict(geo_transform)
+        effective_source_srid = 0
+        if transform is None:
+            transform = lambda wkt: wkt
+    else:
+        effective_source_srid = source_srid
+        if transform is None:
+            transform = get_transform_function(from_srid=source_srid, to_srid=srid)
 
     effective_room_type = "Corridor" if is_corridor else room_type
 
@@ -398,7 +414,11 @@ def process_ifc(file_path, db_url, srid, schema, drop_tables, transform=None,
 
     try:
         create_schema(
-            conn, schema=schema, srid=srid, drop=drop_tables, from_srid=source_srid
+            conn,
+            schema=schema,
+            srid=srid,
+            drop=drop_tables,
+            from_srid=effective_source_srid,
         )
         buffer = _RowBuffer(conn, schema, srid, transform=transform)
 
