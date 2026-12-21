@@ -101,8 +101,8 @@ process_ifc(
 
 Install **ifc2postgis** through the QGIS Plugin Manager, or download the plugin ZIP
 from the [QGIS Plugin Repository](https://plugins.qgis.org/plugins/ifc2postgis/).
-The repository also contains a packaged plugin at
-`ifc2postgis_qgis/ifc2postgis_qgis.zip`.
+The repository also contains a packaged plugin at `ifc2postgis.zip`; rebuild it
+with `./create_zip.ps1` (or `python fix_zip.py`) after changing plugin code.
 
 In QGIS, open the plugin, select the IFC file, configure the database connection and
 target schema, choose the correct CRS (or local coordinates), then run the conversion.
