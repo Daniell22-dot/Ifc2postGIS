@@ -97,9 +97,12 @@ class Ifc2postgisDialog(QDialog):
         self.resize(560, 760)
         self.loaded_layers = []
         self.pointcloud_layer = None
+        self.mesh_layer = None
         self.geo_transform = RigidTransform()
         self.geo_source_wkts = []
-        self.geo_preview_layer = None
+        self.geo_source_mesh_wkts = []
+        self.geo_preview_points_layer = None
+        self.geo_preview_mesh_layer = None
         self.geo_pivot = (0.0, 0.0, 0.0)
         self.geo_map_tool = None
         self.previous_map_tool = None
