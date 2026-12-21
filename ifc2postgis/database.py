@@ -419,10 +419,10 @@ def create_schema(conn, schema, srid, drop, from_srid=0):
                     global_id TEXT UNIQUE NOT NULL,
                     ifc_type TEXT,
                     name TEXT,
-                    element_type TEXT,  -- 'window', 'door', 'elevator', 'stair', etc.
+                    element_type TEXT,
                     room_global_id TEXT,
                     floor_area DOUBLE PRECISION,
-                    orientation_angle DOUBLE PRECISION,  -- degrees from north
+                    orientation_angle DOUBLE PRECISION,
                     asset_tag TEXT,
                     maintenance_schedule TEXT,
                     geom public.geometry(Point, {srid})
@@ -430,6 +430,42 @@ def create_schema(conn, schema, srid, drop, from_srid=0):
                 """
             ).format(schema=sql.Identifier(schema), srid=sql.Literal(srid))
         )
+
+        cursor.execute(
+            sql.SQL(
+                """
+                CREATE TABLE IF NOT EXISTS {schema}.ifc_elements (
+                    id SERIAL PRIMARY KEY,
+                    global_id TEXT UNIQUE NOT NULL,
+                    ifc_type TEXT NOT NULL,
+                    element_type TEXT,
+                    name TEXT,
+                    description TEXT,
+                    tag TEXT,
+                    object_type TEXT,
+                    storey_global_id TEXT,
+                    room_global_id TEXT,
+                    host_global_id TEXT,
+                    asset_tag TEXT,
+                    material TEXT,
+                    floor_area DOUBLE PRECISION,
+                    orientation_angle DOUBLE PRECISION,
+                    properties JSONB,
+                    geom public.geometry(PointZ, {srid})
+                )
+                """
+            ).format(schema=sql.Identifier(schema), srid=sql.Literal(srid))
+        )
+
+        for index_statement in (
+            "CREATE INDEX IF NOT EXISTS ifc_elements_type_idx ON {schema}.ifc_elements (element_type)",
+            "CREATE INDEX IF NOT EXISTS ifc_elements_storey_idx ON {schema}.ifc_elements (storey_global_id)",
+            "CREATE INDEX IF NOT EXISTS ifc_elements_room_idx ON {schema}.ifc_elements (room_global_id)",
+            "CREATE INDEX IF NOT EXISTS ifc_elements_geom_idx ON {schema}.ifc_elements USING GIST (geom)",
+        ):
+            cursor.execute(
+                sql.SQL(index_statement).format(schema=sql.Identifier(schema))
+            )
 
         conn.commit()
     except Exception:
