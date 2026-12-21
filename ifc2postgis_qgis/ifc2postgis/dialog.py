@@ -301,6 +301,268 @@ class Ifc2postgisDialog(QDialog):
         layout.addWidget(self.zoning_label)
         layout.addWidget(self.zoning_text)
 
+    def _build_geo_spin(self, minimum, maximum, value):
+        spin = QDoubleSpinBox()
+        spin.setDecimals(6)
+        spin.setRange(float(minimum), float(maximum))
+        spin.setValue(float(value))
+        return spin
+
+    def _sync_geo_fields(self):
+        self.syncing_geo_fields = True
+        transform = self.geo_transform
+        try:
+            self.geo_x_spin.setValue(transform.dx)
+            self.geo_y_spin.setValue(transform.dy)
+            self.geo_z_spin.setValue(transform.dz)
+            self.geo_rotation_spin.setValue(transform.rotation)
+            self.geo_scale_spin.setValue(transform.scale)
+        finally:
+            self.syncing_geo_fields = False
+        if self.geo_source_wkts:
+            self.georef_status_label.setText(
+                u"dx={0} dy={1} dz={2} rot={3} scale={4}".format(
+                    transform.dx,
+                    transform.dy,
+                    transform.dz,
+                    transform.rotation,
+                    transform.scale,
+                )
+            )
+
+    def _geo_spin_changed(self, _value=None):
+        if self.syncing_geo_fields:
+            return
+        scale = self.geo_scale_spin.value()
+        if scale <= 0:
+            scale = 1.0
+        self.geo_transform.dx = self.geo_x_spin.value()
+        self.geo_transform.dy = self.geo_y_spin.value()
+        self.geo_transform.dz = self.geo_z_spin.value()
+        self.geo_transform.rotation = self.geo_rotation_spin.value()
+        self.geo_transform.scale = scale
+        self._sync_geo_fields()
+        self._rebuild_geo_preview()
+
+    def _geo_values_changed_from_tool(self):
+        self._sync_geo_fields()
+        self._rebuild_geo_preview()
+
+    def _set_geo_buttons_enabled(self, enabled):
+        self.geo_move_button.setEnabled(enabled)
+        self.geo_rotate_button.setEnabled(enabled)
+        self.geo_reset_button.setEnabled(enabled)
+        self.geo_apply_button.setEnabled(enabled)
+
+    def _geo_pivot_target(self):
+        return (
+            self.geo_pivot[0] + self.geo_transform.dx,
+            self.geo_pivot[1] + self.geo_transform.dy,
+            self.geo_pivot[2] + self.geo_transform.dz,
+        )
+
+    def _restore_map_tool(self):
+        canvas = self.iface.mapCanvas()
+        if canvas is not None and self.previous_map_tool is not None:
+            try:
+                canvas.setMapTool(self.previous_map_tool)
+            except Exception:
+                pass
+        self.previous_map_tool = None
+        self.geo_map_tool = None
+
+    def _activate_geo_tool(self, tool):
+        canvas = self.iface.mapCanvas()
+        if canvas is None:
+            QMessageBox.warning(self, u"Georeferencing", u"No map canvas is available.")
+            return
+        self._restore_map_tool()
+        self.previous_map_tool = canvas.mapTool()
+        self.geo_map_tool = tool
+        canvas.setMapTool(tool)
+
+    def start_georeferencing(self):
+        if self.local_crs_checkbox.isChecked():
+            QMessageBox.warning(
+                self,
+                u"Georeferencing",
+                u"Select an EPSG CRS before georeferencing.",
+            )
+            return
+
+        srid = self.crs_widget.crs().postgisSrid()
+        if not srid:
+            QMessageBox.warning(
+                self,
+                u"Georeferencing",
+                u"Select an EPSG-based CRS before georeferencing.",
+            )
+            return
+
+        layer = self.pointcloud_layer
+        if layer is None or not layer.isValid():
+            layer = next(
+                (
+                    item
+                    for item in self.loaded_layers
+                    if item.name() == u"IFC Point Cloud"
+                ),
+                None,
+            )
+        if layer is None or not layer.isValid():
+            QMessageBox.information(
+                self,
+                u"Georeferencing",
+                u"Convert the IFC file first, then start georeferencing.",
+            )
+            return
+
+        wkts = []
+        for feature in layer.getFeatures():
+            geometry = feature.geometry()
+            if geometry is None or geometry.isEmpty():
+                continue
+            wkt = geometry.asWkt(6)
+            if wkt:
+                wkts.append(wkt)
+
+        if not wkts:
+            QMessageBox.warning(
+                self,
+                u"Georeferencing",
+                u"The point cloud layer has no geometry to preview.",
+            )
+            return
+
+        self.geo_source_wkts = wkts
+        self.geo_transform = RigidTransform()
+        self._clear_geo_preview_layer()
+
+        preview = QgsVectorLayer(
+            u"MultiPointZ?crs=EPSG:{0}".format(srid),
+            u"IFC Georeference Preview",
+            u"memory",
+        )
+        if not preview.isValid():
+            preview = QgsVectorLayer(
+                u"MultiPoint?crs=EPSG:{0}".format(srid),
+                u"IFC Georeference Preview",
+                u"memory",
+            )
+        if not preview.isValid():
+            QMessageBox.warning(
+                self,
+                u"Georeferencing",
+                u"QGIS could not create a memory preview layer.",
+            )
+            return
+
+        QgsProject.instance().addMapLayer(preview)
+        self.geo_preview_layer = preview
+        self._rebuild_geo_preview()
+
+        extent = preview.extent()
+        if not extent.isEmpty():
+            center = extent.center()
+            self.geo_pivot = (center.x(), center.y(), 0.0)
+        else:
+            self.geo_pivot = (0.0, 0.0, 0.0)
+        self.geo_transform.pivot = self.geo_pivot
+
+        self._sync_geo_fields()
+        self._set_geo_buttons_enabled(True)
+        self.georef_status_label.setText(
+            u"Preview ready. Drag to move/rotate, or edit dx/dy/dz/rot/scale."
+        )
+
+    def _clear_geo_preview_layer(self):
+        if self.geo_preview_layer is not None:
+            try:
+                QgsProject.instance().removeMapLayer(self.geo_preview_layer.id())
+            except Exception:
+                pass
+        self.geo_preview_layer = None
+
+    def _rebuild_geo_preview(self):
+        layer = self.geo_preview_layer
+        if layer is None or not layer.isValid():
+            return
+
+        provider = layer.dataProvider()
+        feature_ids = layer.allFeatureIds()
+        if feature_ids:
+            provider.deleteFeatures(feature_ids)
+
+        features = []
+        for wkt in self.geo_source_wkts:
+            transformed_wkt = self.geo_transform.transform_wkt(wkt)
+            geometry = QgsGeometry.fromWkt(transformed_wkt)
+            if geometry is None or geometry.isNull():
+                continue
+            feature = QgsFeature()
+            feature.setGeometry(geometry)
+            features.append(feature)
+
+        if features:
+            provider.addFeatures(features)
+        layer.updateExtents()
+        layer.triggerRepaint()
+
+    def start_geo_move(self):
+        if self.geo_preview_layer is None:
+            QMessageBox.information(
+                self, u"Georeferencing", u"Start the preview before moving it."
+            )
+            return
+        self._activate_geo_tool(_GeoMoveTool(self, self.iface.mapCanvas()))
+        self.georef_status_label.setText(
+            u"Drag on the map to move the IFC preview."
+        )
+
+    def start_geo_rotate(self):
+        if self.geo_preview_layer is None:
+            QMessageBox.information(
+                self, u"Georeferencing", u"Start the preview before rotating it."
+            )
+            return
+        self._activate_geo_tool(_GeoRotateTool(self, self.iface.mapCanvas()))
+        self.georef_status_label.setText(
+            u"Drag around the preview centre to rotate it."
+        )
+
+    def reset_georeferencing(self):
+        pivot = self.geo_pivot
+        self.geo_transform = RigidTransform(pivot=pivot)
+        self._sync_geo_fields()
+        self._rebuild_geo_preview()
+
+    def apply_georeferencing(self):
+        if not self.geo_source_wkts:
+            QMessageBox.information(
+                self, u"Georeferencing", u"Start the preview before applying it."
+            )
+            return
+        if self.local_crs_checkbox.isChecked():
+            QMessageBox.warning(
+                self,
+                u"Georeferencing",
+                u"Select an EPSG CRS before applying georeferencing.",
+            )
+            return
+
+        answer = QMessageBox.question(
+            self,
+            u"Apply Georeferencing",
+            u"Rebuild the IFC tables with the current move, rotation and scale?",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            return
+
+        self._sync_geo_fields()
+        self.run_conversion(geo_transform=self.geo_transform, force_drop=True)
+
     def update_crs_widget(self, checked):
         self.crs_widget.setEnabled(not checked)
 
@@ -321,7 +583,7 @@ class Ifc2postgisDialog(QDialog):
 
         return process_ifc
 
-    def run_conversion(self):
+    def run_conversion(self, geo_transform=None, force_drop=False):
         """Run the IFC to PostGIS conversion."""
         ifc_file = self.ifc_file_input.text().strip()
         db_url = self.db_url_input.text().strip()
@@ -340,7 +602,7 @@ class Ifc2postgisDialog(QDialog):
             source_srid = 0
         else:
             srid = self.crs_widget.crs().postgisSrid()
-            source_srid = srid
+            source_srid = 0 if geo_transform is not None else srid
             if not srid:
                 QMessageBox.critical(
                     self,
