@@ -1007,6 +1007,7 @@ class Ifc2postgisDialog(QDialog):
                 pass
         self.loaded_layers = []
         self.pointcloud_layer = None
+        self.mesh_layer = None
 
     def _build_layer(
         self, host, port, database, user, password, params, schema, table_name, title
