@@ -6,6 +6,7 @@ plugin_dependencies=qpip
 description=Turn an IFC building model into PostGIS layers you can query, style and view in 2D and 3D in QGIS.
     Choose an IFC file, enter a PostGIS connection URL, pick a schema and CRS (or local coordinates), then click Convert IFC.
     Sites, buildings, storeys, spaces, the triangulated 3D mesh and the vertex point cloud are added to the current project as separate layers.
+    After conversion, start the georeferencing preview to drag, rotate and scale the model, then apply the transform to rebuild the PostGIS tables.
 about=The plugin makes BIM data usable as spatial data without leaving QGIS.
     It converts each spatial level of an IFC model into a table row with its IFC GlobalId,
     name, 3D geometry and a link to the parent element, so you can join the tables,
@@ -15,7 +16,7 @@ about=The plugin makes BIM data usable as spatial data without leaving QGIS.
     ifc_pointcloud for the vertex cloud of every element.
     An optional room analysis groups spaces by their IFC name and shows the totals in the dialog.
     Choose an EPSG CRS for georeferenced models or local coordinates (SRID 0) for unprojected models.
-version=0.1.1
+version=0.2.0
 author=Daniel Manyasa
 email=manyasadaniel630@gmail.com
 homepage=https://github.com/Daniell22-dot/Ifc2postGIS
