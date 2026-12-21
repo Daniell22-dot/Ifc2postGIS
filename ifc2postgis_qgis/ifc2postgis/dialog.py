@@ -566,7 +566,10 @@ class Ifc2postgisDialog(QDialog):
         )
 
     def start_geo_move(self):
-        if self.geo_preview_layer is None:
+        if (
+            self.geo_preview_points_layer is None
+            and self.geo_preview_mesh_layer is None
+        ):
             QMessageBox.information(
                 self, u"Georeferencing", u"Start the preview before moving it."
             )
@@ -577,7 +580,10 @@ class Ifc2postgisDialog(QDialog):
         )
 
     def start_geo_rotate(self):
-        if self.geo_preview_layer is None:
+        if (
+            self.geo_preview_points_layer is None
+            and self.geo_preview_mesh_layer is None
+        ):
             QMessageBox.information(
                 self, u"Georeferencing", u"Start the preview before rotating it."
             )
@@ -594,7 +600,7 @@ class Ifc2postgisDialog(QDialog):
         self._rebuild_geo_preview()
 
     def apply_georeferencing(self):
-        if not self.geo_source_wkts:
+        if not self.geo_source_wkts and not self.geo_source_mesh_wkts:
             QMessageBox.information(
                 self, u"Georeferencing", u"Start the preview before applying it."
             )
@@ -965,6 +971,8 @@ class Ifc2postgisDialog(QDialog):
                 loaded_tables.append(table_name)
                 if table_name == u"ifc_pointcloud":
                     self.pointcloud_layer = layer
+                elif table_name == u"ifc_mesh":
+                    self.mesh_layer = layer
 
         if not loaded_tables:
             # None of the tables worked - suggest checking the database.
