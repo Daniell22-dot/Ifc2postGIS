@@ -1,3 +1,5 @@
+![ifc2postgis](icon.png)
+
 # ifc2postgis
 
 Convert IFC spatial elements into related PostgreSQL/PostGIS tables. This repository
