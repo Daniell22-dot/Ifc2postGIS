@@ -583,6 +583,17 @@ class Ifc2postgisDialog(QDialog):
 
         return process_ifc
 
+    def clear_georeferencing(self):
+        self._restore_map_tool()
+        self._clear_geo_preview_layer()
+        self.geo_source_wkts = []
+        self.geo_transform = RigidTransform()
+        self._sync_geo_fields()
+        self._set_geo_buttons_enabled(False)
+        self.georef_status_label.setText(
+            u"Convert IFC first, then start georeferencing."
+        )
+
     def run_conversion(self, geo_transform=None, force_drop=False):
         """Run the IFC to PostGIS conversion."""
         ifc_file = self.ifc_file_input.text().strip()
@@ -638,11 +649,12 @@ class Ifc2postgisDialog(QDialog):
                 db_url=db_url,
                 srid=srid,
                 schema=schema,
-                drop_tables=self.drop_checkbox.isChecked(),
+                drop_tables=self.drop_checkbox.isChecked() or force_drop,
                 source_srid=source_srid,
                 room_type=room_type,
                 asset_tag=asset_tag,
                 is_corridor=is_corridor,
+                geo_transform=geo_transform,
             )
             self.status_label.setText(u"Conversion completed successfully!")
             QMessageBox.information(self, u"Success", u"IFC model converted to PostGIS successfully.")
@@ -858,6 +870,7 @@ class Ifc2postgisDialog(QDialog):
         map view so the model is visible in three dimensions.
         """
         schema = self.schema_input.text().strip() or u"public"
+        self._remove_loaded_layers()
         parsed = urlparse(db_url)
         database = (parsed.path or u"").lstrip(u"/")
         host = parsed.hostname or u"localhost"
@@ -889,7 +902,10 @@ class Ifc2postgisDialog(QDialog):
 
             if layer is not None and layer.isValid():
                 QgsProject.instance().addMapLayer(layer)
+                self.loaded_layers.append(layer)
                 loaded_tables.append(table_name)
+                if table_name == u"ifc_pointcloud":
+                    self.pointcloud_layer = layer
 
         if not loaded_tables:
             # None of the tables worked - suggest checking the database.
@@ -912,6 +928,18 @@ class Ifc2postgisDialog(QDialog):
 
         # Open the 3D view so the mesh/point cloud render in 3D.
         self._open_3d_view()
+
+    def _remove_loaded_layers(self):
+        project = QgsProject.instance()
+        for layer in self.loaded_layers:
+            if layer is None:
+                continue
+            try:
+                project.removeMapLayer(layer.id())
+            except Exception:
+                pass
+        self.loaded_layers = []
+        self.pointcloud_layer = None
 
     def _build_layer(
         self, host, port, database, user, password, params, schema, table_name, title
