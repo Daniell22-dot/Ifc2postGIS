@@ -23,11 +23,115 @@ Security:
 - PostGIS extension is auto-created if missing (cloud-friendly)
 """
 
+import math
 import re
 
 import psycopg2
 from psycopg2 import sql
 from psycopg2.extras import execute_values
+
+
+_NUMBER = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
+_TRIPLE = re.compile(r"({0})\s+({0})\s+({0})".format(_NUMBER), re.IGNORECASE)
+_PAIR = re.compile(r"({0})\s+({0})".format(_NUMBER), re.IGNORECASE)
+_SRID_PREFIX = re.compile(r"^\s*SRID=\d+\s*;\s*", re.IGNORECASE)
+
+
+def _fmt(value):
+    text = "{0:.6f}".format(float(value))
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    if text in ("", "-0"):
+        return "0"
+    return text
+
+
+def rotate_point(x, y, angle_degrees):
+    """Rotate a point (x, y) by angle_degrees around the Z-axis.
+
+    Used to handle IFC model rotation relative to true north.
+    """
+    angle_rad = math.radians(angle_degrees)
+    cos_a = math.cos(angle_rad)
+    sin_a = math.sin(angle_rad)
+    x_new = x * cos_a - y * sin_a
+    y_new = x * sin_a + y * cos_a
+    return x_new, y_new
+
+
+def _transform_wkt(wkt, point_fn):
+    """Rewrite every coordinate in a WKT geometry using ``point_fn``.
+
+    Supports 2D and 3D WKT (POINT, MULTIPOINT, LINESTRING, POLYGON,
+    MULTIPOLYGON, ...) and strips an optional EWKT ``SRID=...;`` prefix so the
+    result can be passed to ``ST_GeomFromText`` together with an explicit SRID.
+    """
+    if not wkt:
+        return wkt
+    clean_wkt = _SRID_PREFIX.sub("", wkt)
+    is_3d = bool(re.search(r"\bZM?\b", clean_wkt, re.IGNORECASE))
+
+    def replace_triple(match):
+        x, y, z = point_fn(
+            float(match.group(1)), float(match.group(2)), float(match.group(3))
+        )
+        return "{0} {1} {2}".format(_fmt(x), _fmt(y), _fmt(z))
+
+    def replace_pair(match):
+        x, y, z = point_fn(float(match.group(1)), float(match.group(2)), 0.0)
+        return "{0} {1}".format(_fmt(x), _fmt(y))
+
+    if is_3d:
+        return _TRIPLE.sub(replace_triple, clean_wkt)
+    return _PAIR.sub(replace_pair, clean_wkt)
+
+
+def _apply_rotation(wkt, angle_degrees):
+    """Rotate all WKT coordinates around the Z-axis by ``angle_degrees``."""
+
+    def rotate_xyz(x, y, z):
+        nx, ny = rotate_point(x, y, angle_degrees)
+        return nx, ny, z
+
+    return _transform_wkt(wkt, rotate_xyz)
+
+
+def get_transform_function(from_srid, to_srid, rotation_angle=0):
+    """Return a function that transforms WKT geometry from one SRID to another.
+
+    Uses pyproj to build a coordinate pipeline when ``from_srid`` and
+    ``to_srid`` are both non-zero and different. A rotation angle in degrees
+    is applied around the Z-axis before the CRS transformation. Returns an
+    identity function when no transformation is needed.
+    """
+    needs_crs = bool(from_srid and to_srid and from_srid != to_srid)
+    transformer = None
+    if needs_crs:
+        try:
+            from pyproj import Transformer
+
+            transformer = Transformer.from_crs(
+                from_srid, to_srid, always_xy=True
+            )
+        except Exception as exc:
+            raise RuntimeError(
+                "Coordinate transformation from SRID {0} to {1} requires "
+                "pyproj (install it with 'pip install pyproj'): {2}".format(
+                    from_srid, to_srid, exc
+                )
+            )
+
+    if transformer is None and rotation_angle == 0:
+        return lambda wkt: wkt
+
+    def transform_point(x, y, z):
+        if rotation_angle != 0:
+            x, y = rotate_point(x, y, rotation_angle)
+        if transformer is not None:
+            x, y = transformer.transform(x, y)
+        return x, y, z
+
+    return lambda wkt: _transform_wkt(wkt, transform_point)
 
 
 def validate_srid(srid):
@@ -128,7 +232,7 @@ def connect(db_url):
     return psycopg2.connect(db_url)
 
 
-def create_schema(conn, schema, srid, drop):
+def create_schema(conn, schema, srid, drop, from_srid=0):
     """
     Create the output tables.
 
@@ -141,10 +245,14 @@ def create_schema(conn, schema, srid, drop):
     - Schema is created if it does not exist
 
     If drop is True, existing tables are removed first.
+
+    A transform function for coordinate transformations is created based on
+    from_srid (source IFC CRS) and srid (target PostGIS CRS).
     """
     # Validate inputs security-first
     schema = validate_schema(schema)
     srid = validate_srid(srid)
+    from_srid = validate_srid(from_srid)
 
     # Ensure PostGIS extension is available (auto-create for cloud databases)
     ensure_postgis_extension(conn)
@@ -159,10 +267,12 @@ def create_schema(conn, schema, srid, drop):
     conn.commit()
     cursor.close()
 
+    # Create the output tables
     cursor = conn.cursor()
     try:
         if drop:
             for table in (
+                "ifc_elements",
                 "ifc_pointcloud",
                 "ifc_mesh",
                 "ifc_space",
@@ -176,6 +286,7 @@ def create_schema(conn, schema, srid, drop):
                     )
                 )
 
+        # Hierarchy tables
         cursor.execute(
             sql.SQL(
                 """
@@ -203,6 +314,7 @@ def create_schema(conn, schema, srid, drop):
             ).format(schema=sql.Identifier(schema), srid=sql.Literal(srid))
         )
 
+        # Enhanced with facility management fields
         cursor.execute(
             sql.SQL(
                 """
@@ -218,6 +330,7 @@ def create_schema(conn, schema, srid, drop):
             ).format(schema=sql.Identifier(schema), srid=sql.Literal(srid))
         )
 
+        # Enhanced with facility management fields: room_type, asset_tag
         cursor.execute(
             sql.SQL(
                 """
@@ -227,6 +340,8 @@ def create_schema(conn, schema, srid, drop):
                     name TEXT,
                     long_name TEXT,
                     storey_global_id TEXT,
+                    room_type TEXT,
+                    asset_tag TEXT,
                     geom public.geometry(MultiPointZ, {srid})
                 )
                 """
@@ -265,6 +380,63 @@ def create_schema(conn, schema, srid, drop):
             ).format(schema=sql.Identifier(schema), srid=sql.Literal(srid))
         )
 
+        # New table: facility assets (windows, doors, elevators, stairs)
+        cursor.execute(
+            sql.SQL(
+                """
+                CREATE TABLE IF NOT EXISTS {schema}.facility_assets (
+                    id SERIAL PRIMARY KEY,
+                    global_id TEXT UNIQUE NOT NULL,
+                    ifc_type TEXT,
+                    name TEXT,
+                    element_type TEXT,
+                    room_global_id TEXT,
+                    floor_area DOUBLE PRECISION,
+                    orientation_angle DOUBLE PRECISION,
+                    asset_tag TEXT,
+                    maintenance_schedule TEXT,
+                    geom public.geometry(Point, {srid})
+                )
+                """
+            ).format(schema=sql.Identifier(schema), srid=sql.Literal(srid))
+        )
+
+        cursor.execute(
+            sql.SQL(
+                """
+                CREATE TABLE IF NOT EXISTS {schema}.ifc_elements (
+                    id SERIAL PRIMARY KEY,
+                    global_id TEXT UNIQUE NOT NULL,
+                    ifc_type TEXT NOT NULL,
+                    element_type TEXT,
+                    name TEXT,
+                    description TEXT,
+                    tag TEXT,
+                    object_type TEXT,
+                    storey_global_id TEXT,
+                    room_global_id TEXT,
+                    host_global_id TEXT,
+                    asset_tag TEXT,
+                    material TEXT,
+                    floor_area DOUBLE PRECISION,
+                    orientation_angle DOUBLE PRECISION,
+                    properties JSONB,
+                    geom public.geometry(PointZ, {srid})
+                )
+                """
+            ).format(schema=sql.Identifier(schema), srid=sql.Literal(srid))
+        )
+
+        for index_statement in (
+            "CREATE INDEX IF NOT EXISTS ifc_elements_type_idx ON {schema}.ifc_elements (element_type)",
+            "CREATE INDEX IF NOT EXISTS ifc_elements_storey_idx ON {schema}.ifc_elements (storey_global_id)",
+            "CREATE INDEX IF NOT EXISTS ifc_elements_room_idx ON {schema}.ifc_elements (room_global_id)",
+            "CREATE INDEX IF NOT EXISTS ifc_elements_geom_idx ON {schema}.ifc_elements USING GIST (geom)",
+        ):
+            cursor.execute(
+                sql.SQL(index_statement).format(schema=sql.Identifier(schema))
+            )
+
         conn.commit()
     except Exception:
         conn.rollback()
@@ -273,9 +445,10 @@ def create_schema(conn, schema, srid, drop):
         cursor.close()
 
 
-def _insert_row(conn, schema, table, columns, values, wkt, srid):
+def _insert_row(conn, schema, table, columns, values, wkt, srid, transform):
     """
     Insert a single row. If wkt is None, the geom column is left NULL.
+    If a transform function is provided, it is applied to the WKT before insertion.
     """
     cursor = conn.cursor()
     try:
@@ -290,6 +463,8 @@ def _insert_row(conn, schema, table, columns, values, wkt, srid):
             )
             cursor.execute(statement, values)
         else:
+            # Apply coordinate transformation if transform function exists
+            transformed_wkt = transform(wkt) if transform else wkt
             statement = sql.SQL(
                 "INSERT INTO {0}.{1} ({2}, geom) VALUES ({3}, ST_GeomFromText(%s, %s)) "
                 "ON CONFLICT (global_id) DO NOTHING"
@@ -299,12 +474,12 @@ def _insert_row(conn, schema, table, columns, values, wkt, srid):
                 sql.SQL(", ").join(sql.Identifier(c) for c in columns),
                 sql.SQL(", ").join(sql.Placeholder() for _ in columns),
             )
-            cursor.execute(statement, list(values) + [wkt, srid])
+            cursor.execute(statement, list(values) + [transformed_wkt, srid])
     finally:
         cursor.close()
 
 
-def insert_site(conn, schema, srid, global_id, name, wkt):
+def insert_site(conn, schema, srid, global_id, name, asset_tag=None, wkt=None, transform=lambda w: w):
     _insert_row(
         conn,
         schema=schema,
@@ -313,10 +488,11 @@ def insert_site(conn, schema, srid, global_id, name, wkt):
         values=[global_id, name],
         wkt=wkt,
         srid=srid,
+        transform=transform,
     )
 
 
-def insert_building(conn, schema, srid, global_id, name, site_global_id, wkt):
+def insert_building(conn, schema, srid, global_id, name, site_global_id, wkt, transform=lambda w: w):
     _insert_row(
         conn,
         schema=schema,
@@ -325,10 +501,11 @@ def insert_building(conn, schema, srid, global_id, name, site_global_id, wkt):
         values=[global_id, name, site_global_id],
         wkt=wkt,
         srid=srid,
+        transform=transform,
     )
 
 
-def insert_storey(conn, schema, srid, global_id, name, elevation, building_global_id, wkt):
+def insert_storey(conn, schema, srid, global_id, name, elevation, building_global_id, wkt, transform=lambda w: w):
     _insert_row(
         conn,
         schema=schema,
@@ -337,22 +514,24 @@ def insert_storey(conn, schema, srid, global_id, name, elevation, building_globa
         values=[global_id, name, elevation, building_global_id],
         wkt=wkt,
         srid=srid,
+        transform=transform,
     )
 
 
-def insert_space(conn, schema, srid, global_id, name, long_name, storey_global_id, wkt):
+def insert_space(conn, schema, srid, global_id, name, long_name, storey_global_id, room_type=None, asset_tag=None, wkt=None, transform=lambda w: w):
     _insert_row(
         conn,
         schema=schema,
         table="ifc_space",
-        columns=["global_id", "name", "long_name", "storey_global_id"],
-        values=[global_id, name, long_name, storey_global_id],
+        columns=["global_id", "name", "long_name", "storey_global_id", "room_type", "asset_tag"],
+        values=[global_id, name, long_name, storey_global_id, room_type, asset_tag],
         wkt=wkt,
         srid=srid,
+        transform=transform,
     )
 
 
-def insert_mesh(conn, schema, srid, global_id, ifc_type, name, storey_global_id, wkt):
+def insert_mesh(conn, schema, srid, global_id, ifc_type, name, storey_global_id, wkt, transform=lambda w: w):
     _insert_row(
         conn,
         schema=schema,
@@ -361,10 +540,11 @@ def insert_mesh(conn, schema, srid, global_id, ifc_type, name, storey_global_id,
         values=[global_id, ifc_type, name, storey_global_id],
         wkt=wkt,
         srid=srid,
+        transform=transform,
     )
 
 
-def insert_pointcloud(conn, schema, srid, global_id, ifc_type, name, storey_global_id, wkt):
+def insert_pointcloud(conn, schema, srid, global_id, ifc_type, name, storey_global_id, wkt, transform=lambda w: w):
     _insert_row(
         conn,
         schema=schema,
@@ -373,6 +553,20 @@ def insert_pointcloud(conn, schema, srid, global_id, ifc_type, name, storey_glob
         values=[global_id, ifc_type, name, storey_global_id],
         wkt=wkt,
         srid=srid,
+        transform=transform,
+    )
+
+
+def insert_facility_assets(conn, schema, srid, global_id, ifc_type, name, element_type, room_global_id, floor_area, orientation_angle, asset_tag, maintenance_schedule, geom_wkt, transform=lambda w: w):
+    _insert_row(
+        conn,
+        schema=schema,
+        table="facility_assets",
+        columns=["global_id", "ifc_type", "name", "element_type", "room_global_id", "floor_area", "orientation_angle", "asset_tag", "maintenance_schedule"],
+        values=[global_id, ifc_type, name, element_type, room_global_id, floor_area, orientation_angle, asset_tag, maintenance_schedule],
+        wkt=geom_wkt,
+        srid=srid,
+        transform=transform,
     )
 
 

@@ -23,12 +23,15 @@ import os
 import ifcopenshell
 import ifcopenshell.geom
 import ifcopenshell.util.element
+from psycopg2.extras import Json
 
 from .database import (
     connect,
     create_schema,
     bulk_insert,
+    get_transform_function,
 )
+from .transform import RigidTransform
 
 
 def build_geometry_settings():
@@ -61,7 +64,7 @@ def _fmt(value):
     return text
 
 
-def verts_to_multipoint_wkt(verts, unique=True):
+def verts_to_multipoint_wkt(verts, unique=True, transform=None):
     """
     Convert a flat IfcOpenShell vertex buffer (x, y, z, x, y, z, ...) into
     a ``MULTIPOINT Z`` WKT string.
@@ -70,6 +73,7 @@ def verts_to_multipoint_wkt(verts, unique=True):
         verts: flat sequence of coordinates.
         unique: when True, duplicate vertices are removed (a triangulated
                 mesh repeats most vertices, so this keeps point clouds small).
+        transform: optional rigid transform with an ``apply(x, y, z)`` method.
 
     Returns:
         A ``MULTIPOINT Z`` WKT string, or None when there are no vertices.
@@ -81,6 +85,8 @@ def verts_to_multipoint_wkt(verts, unique=True):
     points = []
     for i in range(0, len(verts) - 2, 3):
         x, y, z = verts[i], verts[i + 1], verts[i + 2]
+        if transform is not None:
+            x, y, z = transform.apply(x, y, z)
         if unique:
             key = (x, y, z)
             if key in seen:
@@ -93,7 +99,7 @@ def verts_to_multipoint_wkt(verts, unique=True):
     return "MULTIPOINT Z ({0})".format(", ".join(points))
 
 
-def verts_faces_to_multipolygon_wkt(verts, faces):
+def verts_faces_to_multipolygon_wkt(verts, faces, transform=None):
     """
     Convert IfcOpenShell vertex and triangle-index buffers into a
     ``MULTIPOLYGON Z`` WKT string.
@@ -101,6 +107,11 @@ def verts_faces_to_multipolygon_wkt(verts, faces):
     ``faces`` is a flat list of triangle vertex indices (i, j, k, i, j, k,
     ...). Each triangle becomes one closed polygon so the result is a valid
     surface mesh that QGIS can render and that PostGIS can store.
+
+    Parameters:
+        verts: flat vertex buffer.
+        faces: flat triangle-index buffer.
+        transform: optional rigid transform with an ``apply(x, y, z)`` method.
 
     Returns:
         A ``MULTIPOLYGON Z`` WKT string, or None when no usable triangles
@@ -111,6 +122,16 @@ def verts_faces_to_multipolygon_wkt(verts, faces):
 
     vertex_count = len(verts) // 3
     polygons = []
+    cache = {}
+
+    def transformed(index):
+        if index not in cache:
+            base = index * 3
+            x, y, z = verts[base], verts[base + 1], verts[base + 2]
+            if transform is not None:
+                x, y, z = transform.apply(x, y, z)
+            cache[index] = "{0} {1} {2}".format(_fmt(x), _fmt(y), _fmt(z))
+        return cache[index]
 
     for i in range(0, len(faces) - 2, 3):
         a, b, c = faces[i], faces[i + 1], faces[i + 2]
@@ -119,16 +140,7 @@ def verts_faces_to_multipolygon_wkt(verts, faces):
         if a == b or b == c or a == c:
             continue
 
-        def point(index):
-            base = index * 3
-            return "{0} {1} {2}".format(
-                _fmt(verts[base]),
-                _fmt(verts[base + 1]),
-                _fmt(verts[base + 2]),
-            )
-
-        pa, pb, pc = point(a), point(b), point(c)
-        # Repeat the first point to close the ring.
+        pa, pb, pc = transformed(a), transformed(b), transformed(c)
         polygons.append("(({0}, {1}, {2}, {0}))".format(pa, pb, pc))
 
     if not polygons:
@@ -136,13 +148,14 @@ def verts_faces_to_multipolygon_wkt(verts, faces):
     return "MULTIPOLYGON Z ({0})".format(", ".join(polygons))
 
 
-def element_geometry(element, settings):
+def element_geometry(element, settings, transform=None):
     """
     Extract both the mesh and the point cloud for a single IFC element.
 
     Parameters:
         element: IfcOpenShell element.
         settings: IfcOpenShell geometry settings.
+        transform: optional rigid transform applied before WKT generation.
 
     Returns:
         A dict with ``mesh`` and ``points`` WKT strings. Either value may be
@@ -162,12 +175,14 @@ def element_geometry(element, settings):
     verts = geometry.verts
     faces = getattr(geometry, "faces", None)
 
-    result["points"] = verts_to_multipoint_wkt(verts)
-    result["mesh"] = verts_faces_to_multipolygon_wkt(verts, faces)
+    result["points"] = verts_to_multipoint_wkt(verts, transform=transform)
+    result["mesh"] = verts_faces_to_multipolygon_wkt(
+        verts, faces, transform=transform
+    )
     return result
 
 
-def element_to_wkt(element, settings):
+def element_to_wkt(element, settings, transform=None):
     """
     Convert one IFC element into a ``MULTIPOINT Z`` WKT string.
 
@@ -178,7 +193,7 @@ def element_to_wkt(element, settings):
         A ``MULTIPOINT Z`` WKT string, or None if the element has no
         geometry representation.
     """
-    return element_geometry(element, settings)["points"]
+    return element_geometry(element, settings, transform=transform)["points"]
 
 
 def find_parent_global_id(element):
@@ -240,10 +255,13 @@ POINTCLOUD_TABLE = (
 )
 
 
-def _spatial_row(product, points_wkt):
+def _spatial_row(product, points_wkt, room_type=None, asset_tag=None):
     """
     Build ``(table, columns, values)`` for one spatial-hierarchy element,
     or None when the element has no GlobalId.
+
+    ``values`` contains the non-geometry columns followed by the geometry
+    WKT, which is the layout expected by :class:`_RowBuffer`.
     """
     global_id = getattr(product, "GlobalId", None)
     if not global_id:
@@ -269,33 +287,17 @@ def _spatial_row(product, points_wkt):
             find_parent_global_id(product),
             points_wkt,
         ]
-    elif ifc_type == "IfcSpace":
-        # Extract room_type and asset_tag if available
-        room_type = getattr(product, "RoomType", None) or ""
-        asset_tag = getattr(product, "AssetTag", None) or ""
-        long_name = getattr(product, "LongName", "") or ""
+    elif ifc_type in ("IfcSpace", "IfcCorridor"):
+        effective_room_type = room_type or getattr(product, "RoomType", None) or ""
+        effective_asset_tag = asset_tag or getattr(product, "AssetTag", None) or ""
         values = [
             global_id,
             product.Name or "",
-            long_name,
+            getattr(product, "LongName", "") or "",
             find_parent_global_id(product),
+            effective_room_type,
+            effective_asset_tag,
             points_wkt,
-            room_type,
-            asset_tag,
-        ]
-    elif ifc_type == "IfcCorridor":
-        # Corridors use the same table structure as spaces
-        room_type = getattr(product, "RoomType", None) or ""
-        asset_tag = getattr(product, "AssetTag", None) or ""
-        long_name = getattr(product, "LongName", "") or ""
-        values = [
-            global_id,
-            product.Name or "",
-            long_name,
-            find_parent_global_id(product),
-            points_wkt,
-            room_type,
-            asset_tag,
         ]
     else:
         return None
@@ -347,8 +349,9 @@ class _RowBuffer:
             self._flush(table)
 
 
-def process_ifc(file_path, db_url, srid, schema, drop_tables, transform=lambda w: w,
-                room_type=None, asset_tag=None, is_corridor=False):
+def process_ifc(file_path, db_url, srid, schema, drop_tables, transform=None,
+                room_type=None, asset_tag=None, is_corridor=False, source_srid=0,
+                geo_transform=None):
     """
     Read the IFC file, extract the spatial hierarchy and per-element
     geometry, and write rows to PostGIS.
@@ -360,6 +363,10 @@ def process_ifc(file_path, db_url, srid, schema, drop_tables, transform=lambda w
     A transform function may be provided to convert geometry WKT from the
     IFC model's source CRS to the target PostGIS SRID. If no transform is
     provided (default identity), geometry is inserted as-is.
+
+    A ``geo_transform`` may be provided to translate, rotate and scale the
+    source vertices before WKT generation. It is typically a
+    :class:`~ifc2postgis.transform.RigidTransform` instance or its dict form.
 
     Additional parameters for facility management:
         room_type: room classification (office, conference, restroom, etc.)
@@ -373,11 +380,26 @@ def process_ifc(file_path, db_url, srid, schema, drop_tables, transform=lambda w
         schema: target schema name.
         drop_tables: if True, drop and recreate the tables first.
         transform: function that takes WKT string and returns transformed WKT.
-            Default is identity (no transformation).
+            When omitted, one is built from ``source_srid`` and ``srid``.
         room_type: room classification string.
         asset_tag: asset tracking identifier string.
-        is_corridor: if True, model elements are corridors.
+        is_corridor: if True, room_type defaults to "Corridor".
+        source_srid: SRID of the source IFC coordinates. Used only when no
+            explicit ``transform`` or ``geo_transform`` is supplied.
+        geo_transform: rigid transform applied to source vertices.
     """
+    if geo_transform is not None:
+        geo_transform = RigidTransform.from_dict(geo_transform)
+        effective_source_srid = 0
+        if transform is None:
+            transform = lambda wkt: wkt
+    else:
+        effective_source_srid = source_srid
+        if transform is None:
+            transform = get_transform_function(from_srid=source_srid, to_srid=srid)
+
+    effective_room_type = "Corridor" if is_corridor else room_type
+
     ifc_file = ifcopenshell.open(file_path)
     settings = build_geometry_settings()
     conn = connect(db_url)
@@ -392,7 +414,13 @@ def process_ifc(file_path, db_url, srid, schema, drop_tables, transform=lambda w
     seen_spatial = set()
 
     try:
-        create_schema(conn, schema=schema, srid=srid, drop=drop_tables, from_srid=0)
+        create_schema(
+            conn,
+            schema=schema,
+            srid=srid,
+            drop=drop_tables,
+            from_srid=effective_source_srid,
+        )
         buffer = _RowBuffer(conn, schema, srid, transform=transform)
 
         iterator = ifcopenshell.geom.iterator(
@@ -413,8 +441,12 @@ def process_ifc(file_path, db_url, srid, schema, drop_tables, transform=lambda w
                         verts = geometry.verts
                         faces = getattr(geometry, "faces", None)
 
-                        points_wkt = verts_to_multipoint_wkt(verts)
-                        mesh_wkt = verts_faces_to_multipolygon_wkt(verts, faces)
+                        points_wkt = verts_to_multipoint_wkt(
+                            verts, transform=geo_transform
+                        )
+                        mesh_wkt = verts_faces_to_multipolygon_wkt(
+                            verts, faces, transform=geo_transform
+                        )
 
                         ifc_type = product.is_a()
                         global_id = product.GlobalId
@@ -423,7 +455,12 @@ def process_ifc(file_path, db_url, srid, schema, drop_tables, transform=lambda w
                         # Spatial hierarchy tables use the vertex cloud.
                         if ifc_type in spatial_types:
                             seen_spatial.add(global_id)
-                            spatial = _spatial_row(product, points_wkt)
+                            spatial = _spatial_row(
+                                product,
+                                points_wkt,
+                                room_type=effective_room_type,
+                                asset_tag=asset_tag,
+                            )
                             if spatial is not None:
                                 buffer.add(*spatial)
 
@@ -460,7 +497,12 @@ def process_ifc(file_path, db_url, srid, schema, drop_tables, transform=lambda w
                 global_id = getattr(product, "GlobalId", None)
                 if not global_id or global_id in seen_spatial:
                     continue
-                spatial = _spatial_row(product, None)
+                spatial = _spatial_row(
+                    product,
+                    None,
+                    room_type=effective_room_type,
+                    asset_tag=asset_tag,
+                )
                 if spatial is not None:
                     buffer.add(*spatial)
 

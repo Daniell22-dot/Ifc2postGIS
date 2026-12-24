@@ -11,7 +11,7 @@ import sys
 import click
 
 from .parser import process_ifc
-from .database import validate_schema, validate_srid
+from .database import validate_schema, validate_srid, get_transform_function
 
 
 @click.command()
@@ -27,7 +27,7 @@ from .database import validate_schema, validate_srid
     "-d",
     required=True,
     help="PostGIS connection string, for example "
-    "postgresql://host:5432/dbname.",
+    "postgresql://user:pass@host:5432/dbname.",
 )
 @click.option(
     "--srid",
@@ -37,6 +37,26 @@ from .database import validate_schema, validate_srid
     show_default=True,
     help="Spatial Reference System Identifier for the output geometries. "
     "Use 0 for local Cartesian coordinates.",
+)
+@click.option(
+    "--source-srid",
+    type=int,
+    default=0,
+    show_default=True,
+    help="Spatial Reference System Identifier of the input IFC model. "
+    "If the IFC model was georeferenced (e.g., via IfcMapConversion), "
+    "specify the source EPSG code. Coordinates will be transformed from "
+    "this source SRID to the target --srid.",
+)
+@click.option(
+    "--rotation-angle",
+    type=float,
+    default=0.0,
+    show_default=True,
+    help="Rotation angle in degrees to apply to IFC model coordinates "
+    "around the Z-axis. Useful for IFC models that are rotated relative "
+    "to true north (e.g., from IfcProject/IfcGrid placement). "
+    "Default is 0 (no rotation).",
 )
 @click.option(
     "--schema",
@@ -52,7 +72,7 @@ from .database import validate_schema, validate_srid
     "Defaults to False to prevent accidental data loss. "
     "Use with caution -- all existing data in the schema will be removed.",
 )
-def main(input, db_url, srid, schema, drop):
+def main(input, db_url, srid, schema, drop, source_srid=0, rotation_angle=0.0):
     """
     Convert an IFC building model into a PostGIS database.
 
@@ -74,6 +94,8 @@ def main(input, db_url, srid, schema, drop):
     click.echo("Drop existing tables: {0}".format(drop))
 
     try:
+        transform = get_transform_function(from_srid=source_srid, to_srid=srid, rotation_angle=rotation_angle)
+
         if drop:
             click.echo(
                 "WARNING: Dropping existing tables - all data will be lost!",
@@ -86,6 +108,7 @@ def main(input, db_url, srid, schema, drop):
             srid=srid,
             schema=schema,
             drop_tables=drop,
+            transform=transform,
         )
     except Exception as exc:
         click.echo("Conversion failed: {0}".format(exc), err=True)

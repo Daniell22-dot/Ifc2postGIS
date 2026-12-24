@@ -8,10 +8,12 @@ plugin works regardless of where the folder is installed.
 """
 
 import os
+import re
 import zipfile
 
 REPO_ROOT = os.path.dirname(os.path.abspath(__file__))
 PLUGIN_NAME = "ifc2postgis"
+EXPECTED_VERSION = "0.2.0"
 PLUGIN_SOURCE = os.path.join(REPO_ROOT, "ifc2postgis_qgis", PLUGIN_NAME)
 CORE_SOURCE = os.path.join(REPO_ROOT, "ifc2postgis")
 
@@ -42,7 +44,9 @@ def build():
 
         with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
             # Plugin UI files (plugin.py, dialog.py, zoning.py, ...).
-            for full_path, relative in _walk(PLUGIN_SOURCE, skip_dirs=("core",)):
+            for full_path, relative in _walk(
+                PLUGIN_SOURCE, skip_dirs=("core", "ifc2postgis")
+            ):
                 archive.write(
                     full_path, "{0}/{1}".format(PLUGIN_NAME, relative)
                 )
@@ -70,6 +74,16 @@ def verify():
         metadata = archive.read(
             "{0}/metadata.txt".format(PLUGIN_NAME)
         ).decode("utf-8")
+        init_source = archive.read(
+            "{0}/__init__.py".format(PLUGIN_NAME)
+        ).decode("utf-8")
+        sources = {
+            name: archive.read(name).decode("utf-8")
+            for name in names
+            if name.startswith("{0}/".format(PLUGIN_NAME)) and name.endswith(".py")
+        }
+        text_sources = dict(sources)
+        text_sources["{0}/metadata.txt".format(PLUGIN_NAME)] = metadata
 
     required = [
         "{0}/__init__.py".format(PLUGIN_NAME),
@@ -79,6 +93,7 @@ def verify():
         "{0}/core/__init__.py".format(PLUGIN_NAME),
         "{0}/core/parser.py".format(PLUGIN_NAME),
         "{0}/core/database.py".format(PLUGIN_NAME),
+        "{0}/core/transform.py".format(PLUGIN_NAME),
     ]
     missing = [name for name in required if name not in names]
     pycache = [name for name in names if "__pycache__" in name or name.endswith(".pyc")]
@@ -87,13 +102,78 @@ def verify():
         for name in names
         if name.startswith("{0}/{0}/".format(PLUGIN_NAME))
     ]
+    absolute_imports = [
+        name
+        for name, source in sources.items()
+        if re.search(r"^\s*(?:from|import)\s+ifc2postgis\b", source, re.MULTILINE)
+    ]
+    metadata_ok = any(
+        line.strip() == "name={0}".format(PLUGIN_NAME)
+        for line in metadata.splitlines()
+    )
+    factory_ok = "from .plugin import Ifc2postgisQgisPlugin" in init_source
+    version_ok = (
+        any(
+            line.strip() == "version={0}".format(EXPECTED_VERSION)
+            for line in metadata.splitlines()
+        )
+        and '__version__ = "{0}"'.format(EXPECTED_VERSION) in init_source
+    )
+    env_files = [
+        name for name in names if ".env" in name or name.endswith(".production")
+    ]
+    credential_pattern = re.compile(
+        r"(?i)postgresql://[^\s]+|"
+        r"^\s*(?:[A-Z_]*(?:SECRET|TOKEN|PASSWORD|API_KEY|DSN|DATABASE_URL|DB_URL)"
+        r"[A-Z_]*)\s*[:=]\s*[^\s#]+"
+    )
+    allowed_placeholders = (
+        "postgresql://user:password@host:port/dbname",
+        "postgresql://user:pass@host:5432/dbname",
+        "postgresql://host:5432/dbname",
+        "postgresql://USER:PASSWORD@HOST:5432/DBNAME?sslmode=require",
+    )
+    secret_hits = sorted(
+        {
+            name
+            for name, source in text_sources.items()
+            for match in credential_pattern.finditer(source)
+            if not any(
+                placeholder in match.group(0)
+                for placeholder in allowed_placeholders
+            )
+        }
+    )
+    compile_errors = []
+    for name, source in sources.items():
+        try:
+            compile(source, name, "exec")
+        except SyntaxError as exc:
+            compile_errors.append("{0}: {1}".format(name, exc))
 
     print("files:", len(names))
     print("missing:", missing)
     print("pycache/pyc:", pycache)
     print("nested duplicate:", nested_bad)
-    print("metadata name ok:", "name={0}".format(PLUGIN_NAME) in metadata)
-    return not missing and not pycache and not nested_bad
+    print("absolute ifc2postgis imports:", absolute_imports)
+    print("metadata name ok:", metadata_ok)
+    print("version ok ({0}):".format(EXPECTED_VERSION), version_ok)
+    print("relative classFactory ok:", factory_ok)
+    print("env/production files:", env_files)
+    print("secret-like literals:", secret_hits)
+    print("compile errors:", compile_errors)
+    return (
+        not missing
+        and not pycache
+        and not nested_bad
+        and not absolute_imports
+        and metadata_ok
+        and version_ok
+        and factory_ok
+        and not env_files
+        and not secret_hits
+        and not compile_errors
+    )
 
 
 if __name__ == "__main__":

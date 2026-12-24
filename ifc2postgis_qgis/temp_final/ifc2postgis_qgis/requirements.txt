@@ -1,2 +1,0 @@
-ifcopenshell
-psycopg2-binary
