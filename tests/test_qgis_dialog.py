@@ -1,0 +1,408 @@
+"""Focused unit tests for the QGIS plugin dialog using lightweight stubs."""
+
+import importlib.util
+import pathlib
+import sys
+import types
+from unittest.mock import patch
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+PLUGIN_DIR = ROOT / "ifc2postgis_qgis" / "ifc2postgis"
+
+
+class _Signal:
+    def __init__(self):
+        self.slots = []
+
+    def connect(self, slot):
+        self.slots.append(slot)
+
+    def emit(self, *args):
+        for slot in self.slots:
+            slot(*args)
+
+
+class _Crs:
+    def __init__(self, srid=4326):
+        if isinstance(srid, str) and srid.upper().startswith("EPSG:"):
+            srid = int(srid.split(":", 1)[1])
+        self.srid = srid
+
+    def postgisSrid(self):
+        return self.srid
+
+    def isValid(self):
+        return self.srid > 0
+
+    def __eq__(self, other):
+        return isinstance(other, _Crs) and other.srid == self.srid
+
+
+class _Point:
+    def __init__(self, x, y):
+        self.x_value = x
+        self.y_value = y
+
+    def x(self):
+        return self.x_value
+
+    def y(self):
+        return self.y_value
+
+
+class _Widget:
+    def __init__(self, *args, **kwargs):
+        self.enabled = True
+        self.checked = False
+        self.text_value = ""
+        self.current_text = ""
+        self.visible = True
+        self.value_value = 0.0
+        self.items = []
+        self.toggled = _Signal()
+        self.clicked = _Signal()
+        self.valueChanged = _Signal()
+
+    def setEnabled(self, value):
+        self.enabled = bool(value)
+
+    def isEnabled(self):
+        return self.enabled
+
+    def setDisabled(self, value):
+        self.enabled = not bool(value)
+
+    def setChecked(self, value):
+        if self.checked != bool(value):
+            self.checked = bool(value)
+            self.toggled.emit(self.checked)
+
+    def isChecked(self):
+        return self.checked
+
+    def setText(self, value):
+        self.text_value = value
+
+    def text(self):
+        return self.text_value
+
+    def setPlainText(self, value):
+        self.text_value = value
+
+    def setPlaceholderText(self, value):
+        self.placeholder = value
+
+    def setAlignment(self, value):
+        self.alignment = value
+
+    def setMaximumHeight(self, value):
+        self.max_height = value
+
+    def setReadOnly(self, value):
+        self.read_only = value
+
+    def setVisible(self, value):
+        self.visible = bool(value)
+
+    def setValue(self, value):
+        self.value_value = value
+        self.valueChanged.emit(value)
+
+    def value(self):
+        return self.value_value
+
+    def setRange(self, minimum, maximum):
+        self.minimum = minimum
+        self.maximum = maximum
+
+    def setDecimals(self, decimals):
+        self.decimals = decimals
+
+    def addItems(self, items):
+        self.items.extend(items)
+
+    def addItem(self, item, data=None):
+        self.items.append((item, data))
+
+    def setCurrentText(self, text):
+        self.current_text = text
+
+    def currentText(self):
+        return self.current_text
+
+    def currentData(self):
+        for item, data in self.items:
+            if item == self.current_text:
+                return data
+        return None
+
+    def setCrs(self, crs):
+        self.current_crs = crs
+
+    def crs(self):
+        return getattr(self, "current_crs", _Crs(4326))
+
+    def addWidget(self, widget):
+        pass
+
+    def addLayout(self, layout):
+        pass
+
+    def setLayout(self, layout):
+        pass
+
+    def setDefault(self, value):
+        self.default = value
+
+    def setWindowTitle(self, title):
+        self.window_title = title
+
+    def resize(self, width, height):
+        self.size = (width, height)
+
+    def exec_(self):
+        return 1
+
+
+def _qgis_stubs():
+    class _Thread:
+        def __init__(self, parent=None):
+            self.running = False
+            self.finished = _Signal()
+
+        def isRunning(self):
+            return self.running
+
+        def start(self):
+            self.running = True
+            try:
+                self.run()
+            finally:
+                self.running = False
+
+        def deleteLater(self):
+            pass
+
+    class _CoordinateTransform:
+        calls = []
+
+        def __init__(self, source, destination, project):
+            self.source = source
+            self.destination = destination
+            _CoordinateTransform.calls.append((source.srid, destination.srid))
+
+        def transform(self, point):
+            return _Point(point.x() + 1000.0, point.y() + 2000.0)
+
+    class _Project:
+        @classmethod
+        def instance(cls):
+            if not hasattr(cls, "_instance"):
+                cls._instance = cls()
+            return cls._instance
+
+        def addMapLayer(self, layer):
+            pass
+
+        def removeMapLayer(self, layer_id):
+            pass
+
+    class _MapTool:
+        def __init__(self, canvas):
+            self.canvas = canvas
+
+    class _Application:
+        @staticmethod
+        def processEvents():
+            pass
+
+        @staticmethod
+        def qgisSettingsDirPath():
+            return str(ROOT / ".pytest_cache")
+
+    class _MessageBox:
+        calls = []
+
+        @classmethod
+        def critical(cls, *args):
+            cls.calls.append(("critical", args))
+
+        @classmethod
+        def information(cls, *args):
+            cls.calls.append(("information", args))
+
+        @classmethod
+        def warning(cls, *args):
+            cls.calls.append(("warning", args))
+
+        @classmethod
+        def question(cls, *args):
+            return cls.Yes
+
+        Yes = 16384
+        No = 65536
+
+    qgis = types.ModuleType("qgis")
+    core = types.ModuleType("qgis.core")
+    gui = types.ModuleType("qgis.gui")
+    pyqt = types.ModuleType("qgis.PyQt")
+    qtcore = types.ModuleType("qgis.PyQt.QtCore")
+    qtwidgets = types.ModuleType("qgis.PyQt.QtWidgets")
+
+    core.QgsApplication = _Application
+    core.QgsCoordinateReferenceSystem = _Crs
+    core.QgsCoordinateTransform = _CoordinateTransform
+    core.QgsDataSourceUri = _Widget
+    core.QgsFeature = _Widget
+    core.QgsGeometry = _Widget
+    core.QgsProject = _Project
+    core.QgsVectorLayer = _Widget
+    gui.QgsMapToolEmitPoint = _MapTool
+    gui.QgsProjectionSelectionWidget = _Widget
+    qtcore.Qt = types.SimpleNamespace(AlignTop=1)
+    qtcore.QThread = _Thread
+    qtcore.pyqtSignal = lambda *args: _Signal()
+    for name in (
+        "QCheckBox", "QComboBox", "QDialog", "QDialogButtonBox",
+        "QDoubleSpinBox", "QFileDialog", "QGroupBox", "QHBoxLayout",
+        "QLabel", "QLineEdit", "QMessageBox", "QPushButton", "QTextEdit",
+        "QVBoxLayout",
+    ):
+        setattr(qtwidgets, name, _MessageBox if name == "QMessageBox" else _Widget)
+
+    qgis.core = core
+    qgis.gui = gui
+    qgis.PyQt = pyqt
+    pyqt.QtCore = qtcore
+    pyqt.QtWidgets = qtwidgets
+
+    return {
+        "qgis": qgis,
+        "qgis.core": core,
+        "qgis.gui": gui,
+        "qgis.PyQt": pyqt,
+        "qgis.PyQt.QtCore": qtcore,
+        "qgis.PyQt.QtWidgets": qtwidgets,
+    }
+
+
+def _load_dialog():
+    spec = importlib.util.spec_from_file_location(
+        "ifc2postgis_dialog_test",
+        PLUGIN_DIR / "dialog.py",
+        submodule_search_locations=[str(PLUGIN_DIR)],
+    )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.modules.pop(spec.name, None)
+    return module
+
+
+def test_setup_ui_connects_corridor_slot():
+    stubs = _qgis_stubs()
+    with patch.dict(sys.modules, stubs):
+        dialog_mod = _load_dialog()
+        iface = types.SimpleNamespace(
+            mapCanvas=lambda: None,
+            messageBar=lambda: types.SimpleNamespace(
+                pushWarning=lambda *a: None, pushCritical=lambda *a: None
+            ),
+        )
+        dialog = dialog_mod.Ifc2postgisDialog(iface)
+        dialog.corridor_checkbox.setChecked(True)
+        assert dialog.room_type_combo.currentText() == "Corridor"
+        assert not dialog.room_type_combo.isEnabled()
+        assert dialog.crs_info_label.text() == "Current CRS: EPSG:4326"
+
+        dialog.local_crs_checkbox.setChecked(True)
+        assert not dialog.crs_widget.isEnabled()
+        assert dialog.crs_info_label.text() == "Current CRS: Local (SRID 0)"
+
+
+def test_geo_map_point_transforms_canvas_crs_to_preview_crs():
+    stubs = _qgis_stubs()
+    canvas = types.SimpleNamespace(
+        mapSettings=lambda: types.SimpleNamespace(destinationCrs=lambda: _Crs(4326))
+    )
+    with patch.dict(sys.modules, stubs):
+        dialog_mod = _load_dialog()
+        dialog = dialog_mod.Ifc2postgisDialog.__new__(dialog_mod.Ifc2postgisDialog)
+        dialog.iface = types.SimpleNamespace(mapCanvas=lambda: canvas)
+        dialog.crs_widget = _Widget()
+        dialog.crs_widget.setCrs(_Crs(3857))
+        dialog.geo_preview_points_layer = types.SimpleNamespace(
+            isValid=lambda: True, crs=lambda: _Crs(3857)
+        )
+        dialog.geo_preview_mesh_layer = None
+
+        point = dialog._geo_map_point(_Point(10.0, 20.0))
+        assert (point.x(), point.y()) == (1010.0, 2020.0)
+        assert stubs["qgis.core"].QgsCoordinateTransform.calls[-1] == (4326, 3857)
+
+
+def test_geo_rotate_tool_uses_map_point_and_wraps_angle():
+    stubs = _qgis_stubs()
+    with patch.dict(sys.modules, stubs):
+        dialog_mod = _load_dialog()
+        dialog = dialog_mod.Ifc2postgisDialog.__new__(dialog_mod.Ifc2postgisDialog)
+        dialog.geo_transform = dialog_mod.RigidTransform()
+        dialog.geo_pivot = (0.0, 0.0, 0.0)
+        dialog._geo_values_changed_from_tool = lambda: None
+        dialog._restore_map_tool = lambda: None
+        dialog._geo_map_point = lambda point: point
+
+        tool = dialog_mod._GeoRotateTool(dialog, _Widget())
+        tool.canvasPressEvent(types.SimpleNamespace(mapPoint=lambda: _Point(1.0, 0.0)))
+        tool.canvasMoveEvent(types.SimpleNamespace(mapPoint=lambda: _Point(0.0, -1.0)))
+        assert dialog.geo_transform.rotation == -90.0
+        tool.canvasReleaseEvent(None)
+
+
+def test_analyze_spaces_raises_on_missing_file():
+    stubs = _qgis_stubs()
+    with patch.dict(sys.modules, stubs):
+        spec = importlib.util.spec_from_file_location(
+            "ifc2postgis_zoning_test", PLUGIN_DIR / "zoning.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        try:
+            module.analyze_spaces(str(ROOT / "does_not_exist.ifc"))
+        except RuntimeError as exc:
+            assert "Cannot open IFC file" in str(exc)
+        else:
+            raise AssertionError("Expected RuntimeError")
+        assert stubs["qgis.PyQt.QtWidgets"].QMessageBox.calls == []
+
+
+def test_run_conversion_runs_worker_and_reports_failure():
+    stubs = _qgis_stubs()
+    with patch.dict(sys.modules, stubs):
+        dialog_mod = _load_dialog()
+        iface = types.SimpleNamespace(
+            mapCanvas=lambda: None,
+            messageBar=lambda: types.SimpleNamespace(
+                pushWarning=lambda *a: None, pushCritical=lambda *a: None
+            ),
+        )
+        dialog = dialog_mod.Ifc2postgisDialog(iface)
+        dialog.ifc_file_input.setText("model.ifc")
+        dialog.db_url_input.setText("postgresql://user:pass@localhost:5432/db")
+
+        calls = []
+
+        def failing_process_ifc(**kwargs):
+            calls.append(kwargs)
+            raise ValueError("boom")
+
+        with patch.object(dialog, "_load_process_ifc", return_value=failing_process_ifc):
+            dialog.run_conversion()
+
+        assert len(calls) == 1
+        assert calls[0]["file_path"] == "model.ifc"
+        assert calls[0]["geo_transform"] is None
+        assert "boom" in dialog.status_label.text()
+        assert dialog.run_button.isEnabled()

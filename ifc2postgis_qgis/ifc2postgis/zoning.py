@@ -3,32 +3,35 @@
 
 from collections import Counter
 
-from qgis.PyQt.QtWidgets import QMessageBox
 
-
-def analyze_spaces(ifc_file, db_url, schema, srid):
+def analyze_spaces(ifc_file, db_url=None, schema=None, srid=None):
     """Analyze IfcSpace elements in any IFC dataset.
 
     Spaces are grouped by their IFC Name, falling back to LongName and then
     to "Unnamed". No room-type vocabulary is assumed, so the results adapt
     to the vocabulary used by the loaded model.
 
+    ``db_url``, ``schema`` and ``srid`` are kept for backwards compatibility;
+    analysis reads only the IFC file.
+
     Parameters:
         ifc_file: Path to the IFC file
-        db_url: PostgreSQL connection URL
-        schema: Database schema name
-        srid: Spatial Reference System Identifier
+        db_url: Unused (kept for backwards compatibility)
+        schema: Unused (kept for backwards compatibility)
+        srid: Unused (kept for backwards compatibility)
 
     Returns:
         Dictionary with the space list and name-based statistics.
+
+    Raises:
+        RuntimeError: if the IFC file cannot be opened.
     """
     import ifcopenshell
 
     try:
         ifc = ifcopenshell.open(ifc_file)
-    except Exception as e:
-        QMessageBox.critical(None, u"Error", u"Cannot open IFC file: {0}".format(str(e)))
-        return None
+    except Exception as exc:
+        raise RuntimeError(u"Cannot open IFC file: {0}".format(str(exc))) from exc
 
     spaces = []
     labels = []

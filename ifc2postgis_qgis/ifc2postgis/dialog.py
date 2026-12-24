@@ -6,6 +6,7 @@ from urllib.parse import parse_qsl, unquote, urlparse
 from qgis.core import (
     QgsApplication,
     QgsCoordinateReferenceSystem,
+    QgsCoordinateTransform,
     QgsDataSourceUri,
     QgsFeature,
     QgsGeometry,
@@ -13,7 +14,7 @@ from qgis.core import (
     QgsVectorLayer,
 )
 from qgis.gui import QgsMapToolEmitPoint, QgsProjectionSelectionWidget
-from qgis.PyQt.QtCore import Qt
+from qgis.PyQt.QtCore import Qt, QThread, pyqtSignal
 from qgis.PyQt.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -34,6 +35,26 @@ from .core.transform import RigidTransform
 from .zoning import analyze_spaces
 
 
+class _ConversionWorker(QThread):
+    """Run the IFC conversion off the GUI thread."""
+
+    succeeded = pyqtSignal()
+    failed = pyqtSignal(str)
+
+    def __init__(self, process_ifc, kwargs, parent=None):
+        super().__init__(parent)
+        self.process_ifc = process_ifc
+        self.kwargs = kwargs
+
+    def run(self):
+        try:
+            self.process_ifc(**self.kwargs)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+        else:
+            self.succeeded.emit()
+
+
 class _GeoMoveTool(QgsMapToolEmitPoint):
     def __init__(self, dialog, canvas):
         super().__init__(canvas)
@@ -41,12 +62,12 @@ class _GeoMoveTool(QgsMapToolEmitPoint):
         self.last_point = None
 
     def canvasPressEvent(self, event):
-        self.last_point = event.mapPoint()
+        self.last_point = self.dialog._geo_map_point(event.mapPoint())
 
     def canvasMoveEvent(self, event):
         if self.last_point is None:
             return
-        point = event.mapPoint()
+        point = self.dialog._geo_map_point(event.mapPoint())
         self.dialog.geo_transform.dx += point.x() - self.last_point.x()
         self.dialog.geo_transform.dy += point.y() - self.last_point.y()
         self.last_point = point
@@ -67,7 +88,7 @@ class _GeoRotateTool(QgsMapToolEmitPoint):
 
     def canvasPressEvent(self, event):
         self.pivot = self.dialog._geo_pivot_target()
-        point = event.mapPoint()
+        point = self.dialog._geo_map_point(event.mapPoint())
         self.start_angle = math.atan2(
             point.y() - self.pivot[1], point.x() - self.pivot[0]
         )
@@ -76,9 +97,13 @@ class _GeoRotateTool(QgsMapToolEmitPoint):
     def canvasMoveEvent(self, event):
         if self.pivot is None:
             return
-        point = event.mapPoint()
+        point = self.dialog._geo_map_point(event.mapPoint())
         angle = math.atan2(point.y() - self.pivot[1], point.x() - self.pivot[0])
         delta = math.degrees(angle - self.start_angle)
+        if delta > 180.0:
+            delta -= 360.0
+        elif delta < -180.0:
+            delta += 360.0
         self.dialog.geo_transform.rotation = self.start_rotation + delta
         self.dialog._geo_values_changed_from_tool()
 
@@ -107,6 +132,7 @@ class Ifc2postgisDialog(QDialog):
         self.geo_map_tool = None
         self.previous_map_tool = None
         self.syncing_geo_fields = False
+        self.conversion_worker = None
         self.setupUi()
         self.bookmarks = self.load_bookmarks()
 
@@ -160,14 +186,14 @@ class Ifc2postgisDialog(QDialog):
         asset_tag_layout.addWidget(self.asset_tag_input)
         layout.addLayout(asset_tag_layout)
 
-        self.coroidor_label = QLabel(u"Is Corridor:")
-        self.coroidor_checkbox = QCheckBox(u"Yes")
-        self.coroidor_checkbox.setChecked(False)
-        self.coroidor_checkbox.toggled.connect(self.update_corridor_state)
-        coroidor_layout = QHBoxLayout()
-        coroidor_layout.addWidget(self.coroidor_label)
-        coroidor_layout.addWidget(self.coroidor_checkbox)
-        layout.addLayout(coroidor_layout)
+        self.corridor_label = QLabel(u"Is Corridor:")
+        self.corridor_checkbox = QCheckBox(u"Yes")
+        self.corridor_checkbox.setChecked(False)
+        self.corridor_checkbox.toggled.connect(self.update_corridor_state)
+        corridor_layout = QHBoxLayout()
+        corridor_layout.addWidget(self.corridor_label)
+        corridor_layout.addWidget(self.corridor_checkbox)
+        layout.addLayout(corridor_layout)
 
         self.crs_label = QLabel(u"Coordinate Reference System (CRS):")
         self.crs_widget = QgsProjectionSelectionWidget()
@@ -207,18 +233,17 @@ class Ifc2postgisDialog(QDialog):
         layout.addWidget(self.run_button)
 
         self.crs_group_box = QGroupBox(u"Coordinate Reference System")
-        crs_layout = QVBoxLayout()
-        
-        self.crs_info_label = QLabel(u"Current CRS: EPSG:{}".format(
-            self.crs_widget.crs().postgisSrid() if self.crs_widget.isEnabled() else "Local (SRID 0)"
-        ))
-        crs_layout.addWidget(self.crs_info_label)
-        
+        crs_group_layout = QVBoxLayout()
+
+        self.crs_info_label = QLabel(u"")
+        self._update_crs_info_label()
+        crs_group_layout.addWidget(self.crs_info_label)
+
         self.update_crs_button = QPushButton(u"Change CRS/SRID")
         self.update_crs_button.clicked.connect(self.update_crs)
-        crs_layout.addWidget(self.update_crs_button)
-        
-        self.crs_group_box.setLayout(crs_layout)
+        crs_group_layout.addWidget(self.update_crs_button)
+
+        self.crs_group_box.setLayout(crs_group_layout)
         layout.addWidget(self.crs_group_box)
 
         self.georef_group_box = QGroupBox(u"Georeferencing")
@@ -363,6 +388,35 @@ class Ifc2postgisDialog(QDialog):
             self.geo_pivot[1] + self.geo_transform.dy,
             self.geo_pivot[2] + self.geo_transform.dz,
         )
+
+    def _geo_map_point(self, point):
+        """Convert a map-canvas point into the georeferencing preview CRS."""
+        canvas = self.iface.mapCanvas()
+        layer = self.geo_preview_points_layer or self.geo_preview_mesh_layer
+        target_crs = (
+            layer.crs()
+            if layer is not None and layer.isValid()
+            else QgsCoordinateReferenceSystem(
+                u"EPSG:{0}".format(self.crs_widget.crs().postgisSrid())
+            )
+        )
+        canvas_crs = (
+            canvas.mapSettings().destinationCrs() if canvas is not None else None
+        )
+        if (
+            canvas_crs is not None
+            and canvas_crs.isValid()
+            and target_crs.isValid()
+            and canvas_crs != target_crs
+        ):
+            try:
+                coordinate_transform = QgsCoordinateTransform(
+                    canvas_crs, target_crs, QgsProject.instance()
+                )
+                return coordinate_transform.transform(point)
+            except Exception:
+                return point
+        return point
 
     def _restore_map_tool(self):
         canvas = self.iface.mapCanvas()
@@ -628,6 +682,31 @@ class Ifc2postgisDialog(QDialog):
 
     def update_crs_widget(self, checked):
         self.crs_widget.setEnabled(not checked)
+        self._update_crs_info_label()
+        if checked:
+            self.clear_georeferencing()
+
+    def _update_crs_info_label(self):
+        if self.local_crs_checkbox.isChecked() or not self.crs_widget.isEnabled():
+            label = u"Local (SRID 0)"
+        else:
+            label = u"EPSG:{0}".format(self.crs_widget.crs().postgisSrid())
+        self.crs_info_label.setText(u"Current CRS: {0}".format(label))
+
+    def update_corridor_state(self, checked):
+        self.room_type_combo.setDisabled(bool(checked))
+        if checked:
+            self.room_type_combo.setCurrentText(u"Corridor")
+
+    def _set_conversion_running(self, running):
+        self.run_button.setEnabled(not running)
+        self.reparse_button.setEnabled(not running)
+        self.update_crs_button.setEnabled(not running)
+        self.geo_apply_button.setEnabled(
+            not running and bool(self.geo_source_wkts or self.geo_source_mesh_wkts)
+        )
+        if running:
+            self.screenshot_button.setEnabled(False)
 
     def select_ifc_file(self):
         """Open file dialog to select IFC file."""
@@ -689,7 +768,7 @@ class Ifc2postgisDialog(QDialog):
 
         room_type = self.room_type_combo.currentText()
         asset_tag = self.asset_tag_input.text().strip()
-        is_corridor = self.coroidor_checkbox.isChecked()
+        is_corridor = self.corridor_checkbox.isChecked()
 
         try:
             process_ifc = self._load_process_ifc()
@@ -701,39 +780,56 @@ class Ifc2postgisDialog(QDialog):
                 u"Install its dependencies from the QGIS Python Console:\n"
                 u"import sys, subprocess; subprocess.check_call([sys.executable, "
                 u"'-m', 'pip', 'install', 'ifcopenshell==0.9.0.post1', "
-                u"'psycopg2-binary'])".format(str(exc)),
+                u"'psycopg2-binary', 'pyproj'])".format(str(exc)),
             )
             return
 
+        if self.conversion_worker is not None and self.conversion_worker.isRunning():
+            return
+
+        kwargs = {
+            "file_path": ifc_file,
+            "db_url": db_url,
+            "srid": srid,
+            "schema": schema,
+            "drop_tables": self.drop_checkbox.isChecked() or force_drop,
+            "source_srid": source_srid,
+            "room_type": room_type,
+            "asset_tag": asset_tag,
+            "is_corridor": is_corridor,
+            "geo_transform": geo_transform,
+        }
         self.status_label.setText(u"Converting IFC model...")
-        QgsApplication.processEvents()
+        self._set_conversion_running(True)
+        self.conversion_worker = _ConversionWorker(process_ifc, kwargs, self)
+        self.conversion_worker.succeeded.connect(
+            lambda: self._on_conversion_succeeded(ifc_file, db_url, schema, srid)
+        )
+        self.conversion_worker.failed.connect(self._on_conversion_failed)
+        self.conversion_worker.finished.connect(
+            self.conversion_worker.deleteLater
+        )
+        self.conversion_worker.start()
 
-        try:
-            process_ifc(
-                file_path=ifc_file,
-                db_url=db_url,
-                srid=srid,
-                schema=schema,
-                drop_tables=self.drop_checkbox.isChecked() or force_drop,
-                source_srid=source_srid,
-                room_type=room_type,
-                asset_tag=asset_tag,
-                is_corridor=is_corridor,
-                geo_transform=geo_transform,
-            )
-            self.status_label.setText(u"Conversion completed successfully!")
-            QMessageBox.information(self, u"Success", u"IFC model converted to PostGIS successfully.")
+    def _on_conversion_succeeded(self, ifc_file, db_url, schema, srid):
+        self._set_conversion_running(False)
+        self.status_label.setText(u"Conversion completed successfully!")
+        QMessageBox.information(
+            self, u"Success", u"IFC model converted to PostGIS successfully."
+        )
 
-            self.load_into_qgis(db_url)
-            self.screenshot_button.setEnabled(True)
-            self.reparse_button.setEnabled(True)
-            self.save_bookmarks()
+        self.load_into_qgis(db_url)
+        self.screenshot_button.setEnabled(True)
+        self.reparse_button.setEnabled(True)
+        self.save_bookmarks()
 
-            if self.zoning_checkbox.isChecked():
-                self.run_room_analysis(ifc_file, db_url, schema, srid)
-        except Exception as e:
-            self.status_label.setText(u"Conversion failed: {0}".format(str(e)))
-            QMessageBox.critical(self, u"Error", u"Conversion failed: {0}".format(str(e)))
+        if self.zoning_checkbox.isChecked():
+            self.run_room_analysis(ifc_file, db_url, schema, srid)
+
+    def _on_conversion_failed(self, message):
+        self._set_conversion_running(False)
+        self.status_label.setText(u"Conversion failed: {0}".format(message))
+        QMessageBox.critical(self, u"Error", u"Conversion failed: {0}".format(message))
 
     def run_room_analysis(self, ifc_file, db_url, schema, srid):
         """Run room analysis on spaces from the loaded IFC dataset."""
@@ -756,20 +852,13 @@ class Ifc2postgisDialog(QDialog):
                     stats["by_type"].items(), key=lambda item: (-item[1], item[0])
                 ):
                     lines.append(u"  {0}: {1}".format(label, count))
-                # Display in scrollable text area, truncated if too long
-                text = "\n".join(lines)
-                if len(text) > 500:
-                    self.log_text.setPlainText(text)
-                    self.log_text.setVisible(True)
-                    self.zoning_text.setVisible(False)
-                    self.log_label.setVisible(True)
-                else:
-                    self.zoning_text.setPlainText(text)
-                    self.zoning_text.setVisible(True)
-                    self.log_label.setVisible(False)
+                self.zoning_text.setPlainText("\n".join(lines))
+                self.zoning_text.setVisible(True)
+                self.log_label.setVisible(False)
         except Exception as e:
-            self.iface.messageBar().pushWarning(u"Room Analysis", u"Analysis completed with warnings: {0}".format(str(e)))
-            # Show in log area on error
+            self.iface.messageBar().pushWarning(
+                u"Room Analysis", u"Analysis completed with warnings: {0}".format(str(e))
+            )
             self.log_text.setPlainText(u"Room analysis completed with warnings.")
             self.log_text.setVisible(True)
             self.log_label.setVisible(True)
@@ -810,48 +899,38 @@ class Ifc2postgisDialog(QDialog):
         Useful if CRS or other settings were changed after initial conversion.
         """
         self.status_label.setText(u"Re-parsing IFC model...")
-        QgsApplication.processEvents()
+        self.run_conversion()
 
-        # Disable buttons during reparsing
-        self.reparse_button.setEnabled(False)
-        self.run_button.setEnabled(False)
-        self.screenshot_button.setEnabled(False)
+    def _bookmarks_path(self):
+        import os
 
-        try:
-            self.run_conversion()
-        except Exception as e:
-            self.iface.messageBar().pushCritical(
-                u"Conversion Error",
-                u"Reparse failed: {0}".format(str(e))
-            )
-        finally:
-            # Re-enable buttons
-            self.reparse_button.setEnabled(True)
-            self.run_button.setEnabled(True)
-            if self.local_crs_checkbox.isChecked() or self.crs_widget.isEnabled():
-                self.screenshot_button.setEnabled(True)
-            self.status_label.setText(u"Ready")
+        settings_dir = QgsApplication.qgisSettingsDirPath()
+        return os.path.join(settings_dir, u"ifc2postgis_bookmarks.json")
 
     def save_bookmarks(self):
-        """Save bookmarks to a JSON file."""
+        """Save bookmarks to the user's QGIS profile directory."""
         import json
-        import os
-        bookmarks_path = os.path.join(
-            os.path.dirname(__file__), u"bookmarks.json"
-        )
-        with open(bookmarks_path, u"w", encoding=u"utf-8") as f:
-            json.dump(self.bookmarks, f)
+
+        try:
+            with open(self._bookmarks_path(), u"w", encoding=u"utf-8") as f:
+                json.dump(self.bookmarks, f)
+        except (OSError, TypeError) as exc:
+            self.iface.messageBar().pushWarning(
+                u"Bookmarks", u"Could not save bookmarks: {0}".format(str(exc))
+            )
 
     def load_bookmarks(self):
-        """Load bookmarks from a JSON file."""
+        """Load bookmarks from the user's QGIS profile directory."""
         import json
         import os
-        bookmarks_path = os.path.join(
-            os.path.dirname(__file__), u"bookmarks.json"
-        )
+
+        bookmarks_path = self._bookmarks_path()
         if os.path.exists(bookmarks_path):
-            with open(bookmarks_path, encoding=u"utf-8") as f:
-                return json.load(f)
+            try:
+                with open(bookmarks_path, encoding=u"utf-8") as f:
+                    return json.load(f)
+            except (OSError, ValueError):
+                return []
         return []
 
     def update_crs(self):
@@ -916,14 +995,7 @@ class Ifc2postgisDialog(QDialog):
             self.local_crs_checkbox.setChecked(False)
             self.update_crs_widget(False)
 
-        self.crs_info_label.setText(
-            u"Current CRS: {0}".format(
-                u"Local (SRID 0)"
-                if self.local_crs_checkbox.isChecked()
-                else u"EPSG:{0}".format(self.crs_widget.crs().postgisSrid())
-            )
-        )
-
+        self._update_crs_info_label()
         self.clear_georeferencing()
         self.run_conversion()
 
