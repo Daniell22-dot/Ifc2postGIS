@@ -33,8 +33,9 @@ the hierarchy tables; element-to-storey links use spatial containment.
 - PostgreSQL with the PostGIS extension available
 - QGIS 3.x to use the graphical plugin
 
-The Python package dependencies (IfcOpenShell, psycopg2-binary, and Click) are declared
-in `pyproject.toml`.
+The Python package dependencies (IfcOpenShell, psycopg2-binary, Click, and pyproj) are declared
+in `pyproject.toml`. `pyproj` is required when transforming coordinates between two
+different EPSG SRIDs.
 
 ## Install the Python package and CLI
 
@@ -74,10 +75,11 @@ transformed to the target SRID.
 | `--db-url` | `-d` | Required | PostgreSQL connection URL. |
 | `--srid` | `-s` | `4326` | Geometry SRID; use `0` for local coordinates. |
 | `--source-srid` |  | `0` | Source SRID of the IFC model; used for coordinate transformation. |
+| `--rotation-angle` |  | `0.0` | Rotation in degrees around the Z-axis before CRS transformation. |
 | `--schema` |  | `public` | Target schema. |
-| `--drop` / `--no-drop` |  | `--no-drop` | Drop and recreate the four output tables, or keep them. |
+| `--drop` / `--no-drop` |  | `--no-drop` | Drop and recreate the output tables, or keep them. |
 
-`--drop` is destructive: it drops the four output tables with `CASCADE` before
+`--drop` is destructive: it drops the output tables with `CASCADE` before
 recreating them. Back up the target schema and confirm the database before using it.
 Without `--drop`, duplicate GlobalIds are skipped rather than updated; use a clean
 schema or deliberately recreate the output tables when you need a fresh conversion.
@@ -114,21 +116,26 @@ drops existing tables.
 After a successful conversion the plugin adds the hierarchy, mesh, and point-cloud
 layers to the project and opens the 3D map view so the model can be inspected in three
 dimensions. The mesh layer (`IFC 3D Model (Mesh)`) holds the triangulated surfaces and
-the point-cloud layer (`IFC Point Cloud`) holds the element vertices.
+the point-cloud layer (`IFC Point Cloud`) holds the element vertices. With an EPSG CRS
+selected, use **Start Preview** under Georeferencing to drag, rotate, scale, and apply a
+rigid transform before rebuilding the PostGIS tables.
 
 ## Output tables
+
+The converter populates six tables:
 
 | Table | Main columns | Geometry |
 |---|---|---|
 | `ifc_site` | `global_id`, `name` | `geom` (`MULTIPOINT Z`, nullable) |
 | `ifc_building` | `global_id`, `name`, `site_global_id` | `geom` (`MULTIPOINT Z`, nullable) |
 | `ifc_storey` | `global_id`, `name`, `elevation`, `building_global_id` | `geom` (`MULTIPOINT Z`, nullable) |
-| `ifc_space` | `global_id`, `name`, `long_name`, `storey_global_id` | `geom` (`MULTIPOINT Z`, nullable) |
+| `ifc_space` | `global_id`, `name`, `long_name`, `storey_global_id`, `room_type`, `asset_tag` | `geom` (`MULTIPOINT Z`, nullable) |
 | `ifc_mesh` | `global_id`, `ifc_type`, `name`, `storey_global_id` | `geom` (`MULTIPOLYGON Z`, nullable) |
 | `ifc_pointcloud` | `global_id`, `ifc_type`, `name`, `storey_global_id` | `geom` (`MULTIPOINT Z`, nullable) |
 
-Parent GlobalIds are stored as text; the current schema does not enforce foreign-key
-constraints. See [docs/schema.md](docs/schema.md) for table details and example queries.
+`create_schema` also prepares `facility_assets` and `ifc_elements` for facility
+management data, but the current converter does not populate them. Parent GlobalIds are
+stored as text; the current schema does not enforce foreign-key constraints. See [docs/schema.md](docs/schema.md) for table details and example queries.
 
 ## Data flow
 

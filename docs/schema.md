@@ -1,10 +1,12 @@
 # Database schema
 
-The converter creates six tables in the target schema. The four hierarchy
-tables use `geometry(MultiPointZ, SRID)` so they can hold three-dimensional
-coordinates; `ifc_mesh` uses `geometry(MultiPolygonZ, SRID)` and
-`ifc_pointcloud` uses `geometry(MultiPointZ, SRID)`. The default SRID is
-4326. Pass 0 on the command line to store unprojected local coordinates.
+The converter creates eight tables in the target schema: six populated output
+tables plus `facility_assets` and `ifc_elements`, which are prepared but not
+populated by the current converter. The hierarchy tables use
+`geometry(MultiPointZ, SRID)` so they can hold three-dimensional coordinates;
+`ifc_mesh` uses `geometry(MultiPolygonZ, SRID)` and `ifc_pointcloud` uses
+`geometry(MultiPointZ, SRID)`. The default SRID is 4326. Pass 0 on the command
+line to store unprojected local coordinates.
 
 ## Tables
 
@@ -55,6 +57,8 @@ Stores spaces and links them to their parent storey.
 | name             | TEXT                      | Space name                     |
 | long_name        | TEXT                      | Space long name                |
 | storey_global_id | TEXT                      | GlobalId of parent storey      |
+| room_type        | TEXT                      | Room classification            |
+| asset_tag        | TEXT                      | Asset tracking identifier      |
 | geom             | geometry(MultiPointZ, SRID) | 3D geometry, may be null       |
 
 ### ifc_mesh

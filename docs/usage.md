@@ -38,25 +38,26 @@ success.
 
 ## Options
 
-| Option   | Short | Default   | Description                                              |
-|----------|-------|-----------|----------------------------------------------------------|
-| Option             | Short | Default       | Description                                                |
-|--------------------|-------|---------------|------------------------------------------------------------|
-| `--input`          | `-i`  | Required      | Path to the IFC file.                                      |
-| `--db-url`         | `-d`  | Required      | PostgreSQL connection string.                              |
-| `--srid`           | `-s`  | `4326`        | Geometry SRID; use `0` for local coordinates.              |
-| `--schema`         |       | `public`       | Target schema for generated tables.                        |
-| `--drop/--no-drop` |       | `--no-drop`   | Recreate output tables with `--drop`; otherwise keep them. |
+| Option                 | Short | Default   | Description                                                                 |
+|------------------------|-------|-----------|-----------------------------------------------------------------------------|
+| `--input`              | `-i`  | Required      | Path to the IFC file.                                                       |
+| `--db-url`             | `-d`  | Required      | PostgreSQL connection string.                                               |
+| `--srid`               | `-s`  | `4326`        | Geometry SRID; use `0` for local coordinates.                               |
+| `--source-srid`        |       | `0`         | Source SRID of the IFC model; used for coordinate transformation.            |
+| `--rotation-angle`     |       | `0.0`       | Rotation in degrees around the Z-axis before CRS transformation.            |
+| `--schema`             |       | `public`       | Target schema for generated tables.                                         |
+| `--drop/--no-drop`     |       | `--no-drop`   | Recreate output tables with `--drop`; otherwise keep them.                  |
 
-The default is `--no-drop`. Use `--drop` with care: the converter drops
-the output tables with `CASCADE` before recreating them.
+The default is `--no-drop`. Use `--drop` with care: the converter drops the output tables with `CASCADE` before recreating them.
 
 ## Output and QGIS layers
 
-Each run writes the hierarchy tables (`ifc_site`, `ifc_building`,
+Each run writes the populated hierarchy tables (`ifc_site`, `ifc_building`,
 `ifc_storey`, `ifc_space`), the triangulated surface mesh (`ifc_mesh`) and
-the vertex point cloud (`ifc_pointcloud`). The QGIS plugin loads all six as
-layers and opens the 3D map view so the mesh renders as a 3D model.
+the vertex point cloud (`ifc_pointcloud`). The tables `facility_assets` and
+`ifc_elements` are created but not populated by the current converter. The
+QGIS plugin loads the six populated layers and opens the 3D map view so the
+mesh renders as a 3D model.
 
 ## Coordinate systems
 
@@ -80,6 +81,10 @@ coordinate reference systems. For example:
 If only `--srid` is specified (without `--source-srid`), the converter assumes
 the IFC model uses local Cartesian coordinates (SRID 0) and inserts geometries
 with the target SRID without transformation.
+
+When `--source-srid` is supplied with a different value from `--srid`, the
+converter uses :mod:`pyproj` to transform the geometry coordinates. Make sure
+pyproj is installed (`pip install pyproj`).
 
 ## Example workflow
 
