@@ -23,11 +23,27 @@ Security:
 - PostGIS extension is auto-created if missing (cloud-friendly)
 """
 
+import math
 import re
 
 import psycopg2
 from psycopg2 import sql
-from psycopg2.extras import Json, execute_values
+from psycopg2.extras import execute_values
+
+
+_NUMBER = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
+_TRIPLE = re.compile(r"({0})\s+({0})\s+({0})".format(_NUMBER), re.IGNORECASE)
+_PAIR = re.compile(r"({0})\s+({0})".format(_NUMBER), re.IGNORECASE)
+_SRID_PREFIX = re.compile(r"^\s*SRID=\d+\s*;\s*", re.IGNORECASE)
+
+
+def _fmt(value):
+    text = "{0:.6f}".format(float(value))
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    if text in ("", "-0"):
+        return "0"
+    return text
 
 
 def rotate_point(x, y, angle_degrees):
@@ -35,7 +51,6 @@ def rotate_point(x, y, angle_degrees):
 
     Used to handle IFC model rotation relative to true north.
     """
-    import math
     angle_rad = math.radians(angle_degrees)
     cos_a = math.cos(angle_rad)
     sin_a = math.sin(angle_rad)
@@ -44,111 +59,79 @@ def rotate_point(x, y, angle_degrees):
     return x_new, y_new
 
 
-def get_transform_function(from_srid, to_srid, rotation_angle=0):
-    """Return a function that transforms WKT geometry from one SRID to another.
+def _transform_wkt(wkt, point_fn):
+    """Rewrite every coordinate in a WKT geometry using ``point_fn``.
 
-    Uses pyproj to create a coordinate transformation pipeline.
-    If from_srid == to_srid, returns identity function.
-    If from_srid == 0, assumes local Cartesian coordinates and returns identity.
-    A rotation angle (in degrees) can be specified to rotate coordinates
-    around the Z-axis (typical for IFC models rotated relative to true north).
+    Supports 2D and 3D WKT (POINT, MULTIPOINT, LINESTRING, POLYGON,
+    MULTIPOLYGON, ...) and strips an optional EWKT ``SRID=...;`` prefix so the
+    result can be passed to ``ST_GeomFromText`` together with an explicit SRID.
     """
-    if from_srid == to_srid or from_srid == 0 or to_srid == 0:
-        # Still apply rotation if specified
-        if rotation_angle == 0:
-            return lambda wkt: wkt
-        return lambda wkt: _apply_rotation(wkt, rotation_angle)
-    try:
-        from pyproj import Transformer
-        transformer = Transformer.from_crs(
-            from_srid, to_srid, always_xy=True
+    if not wkt:
+        return wkt
+    clean_wkt = _SRID_PREFIX.sub("", wkt)
+    is_3d = bool(re.search(r"\bZM?\b", clean_wkt, re.IGNORECASE))
+
+    def replace_triple(match):
+        x, y, z = point_fn(
+            float(match.group(1)), float(match.group(2)), float(match.group(3))
         )
-        def transform(wkt):
-            # Apply rotation first, then CRS transformation
-            rotated_wkt = _apply_rotation(wkt, rotation_angle)
-            # pyproj expects x,y (lon,lat) order with always_xy=True
-            # WKT from ifc2postgis is in formating EWKT (geometry expressed as text)
-            # We need to parse, transform, and reconstruct
-            import re
-            # Try to extract POINT, MULTIPOINT, Multipoint etc
-            point_match = re.match(r'POINT\((-?\d+\.?\d*)\s+(-?\d+\.?\d*)\)', rotated_wkt, re.IGNORECASE)
-            if point_match:
-                x, y = float(point_match.group(1)), float(point_match.group(2))
-                # Apply rotation if not already done (double-check)
-                if rotation_angle != 0:
-                    x, y = rotate_point(x, y, rotation_angle)
-                tx, ty = transformer.transform(x, y)
-                return f"SRID={to_srid};POINT({tx} {ty})"
-            # For other geometry types, apply rotation then return original (partial support)
-            if rotation_angle != 0:
-                return _apply_rotation(wkt, rotation_angle)
-            return wkt
-        return transform
-    except Exception:
-        # Fallback: just apply rotation if specified
-        if rotation_angle != 0:
-            return lambda wkt: _apply_rotation(wkt, rotation_angle)
-        return lambda wkt: wkt
+        return "{0} {1} {2}".format(_fmt(x), _fmt(y), _fmt(z))
+
+    def replace_pair(match):
+        x, y, z = point_fn(float(match.group(1)), float(match.group(2)), 0.0)
+        return "{0} {1}".format(_fmt(x), _fmt(y))
+
+    if is_3d:
+        return _TRIPLE.sub(replace_triple, clean_wkt)
+    return _PAIR.sub(replace_pair, clean_wkt)
 
 
 def _apply_rotation(wkt, angle_degrees):
-    """Apply rotation to WKT geometry string.
+    """Rotate all WKT coordinates around the Z-axis by ``angle_degrees``."""
 
-    Handles POINT, MULTIPOINT, MULTIPOLYGON, and general WKT with coordinate pairs.
-    Uses a simple regex-based approach for common geometry types.
+    def rotate_xyz(x, y, z):
+        nx, ny = rotate_point(x, y, angle_degrees)
+        return nx, ny, z
+
+    return _transform_wkt(wkt, rotate_xyz)
+
+
+def get_transform_function(from_srid, to_srid, rotation_angle=0):
+    """Return a function that transforms WKT geometry from one SRID to another.
+
+    Uses pyproj to build a coordinate pipeline when ``from_srid`` and
+    ``to_srid`` are both non-zero and different. A rotation angle in degrees
+    is applied around the Z-axis before the CRS transformation. Returns an
+    identity function when no transformation is needed.
     """
-    import math
-    import re
+    needs_crs = bool(from_srid and to_srid and from_srid != to_srid)
+    transformer = None
+    if needs_crs:
+        try:
+            from pyproj import Transformer
 
-    angle_rad = math.radians(angle_degrees)
-    cos_a = math.cos(angle_rad)
-    sin_a = math.sin(angle_rad)
+            transformer = Transformer.from_crs(
+                from_srid, to_srid, always_xy=True
+            )
+        except Exception as exc:
+            raise RuntimeError(
+                "Coordinate transformation from SRID {0} to {1} requires "
+                "pyproj (install it with 'pip install pyproj'): {2}".format(
+                    from_srid, to_srid, exc
+                )
+            )
 
-    # Handle POINT(x y)
-    point_match = re.match(r'POINT\((-?\d+\.?\d*)\s+(-?\d+\.?\d*)\)', wkt, re.IGNORECASE)
-    if point_match:
-        x, y = float(point_match.group(1)), float(point_match.group(2))
-        x_new = x * cos_a - y * sin_a
-        y_new = x * sin_a + y * cos_a
-        return f"POINT({x_new} {y_new})"
+    if transformer is None and rotation_angle == 0:
+        return lambda wkt: wkt
 
-    # Handle MULTIPOINT Z (x y z, x y z, ...)
-    multipoint_match = re.match(r'MULTIPOINT Z \(\s*\((-?\d+\.?\d*)\s+(-?\d+\.?\d*)\s+(-?\d+\.?\d*)\)\s*', wkt, re.IGNORECASE)
-    if multipoint_match:
-        coords = []
-        # Extract all coordinate triples
-        inner = multipoint_match.group(1)
-        # Find all (x y z) groups
-        for xyz_match in re.finditer(r'\((-?\d+\.?\d*)\s+(-?\d+\.?\d*)\s+(-?\d+\.?\d*)\)', inner):
-            x, y, z = float(xyz_match.group(1)), float(xyz_match.group(2)), float(xyz_match.group(3))
-            x_new = x * cos_a - y * sin_a
-            y_new = x * sin_a + y * cos_a
-            coords.append(f"({x_new} {y_new} {z})")
-        return f"MULTIPOINT Z ({' '.join(coords)})"
+    def transform_point(x, y, z):
+        if rotation_angle != 0:
+            x, y = rotate_point(x, y, rotation_angle)
+        if transformer is not None:
+            x, y = transformer.transform(x, y)
+        return x, y, z
 
-    # Handle MULTIPOLYGON Z
-    multipolygon_match = re.match(r'MULTIPOLYGON Z \(\s*\(\((-?\d+\.?\d*)\s+(-?\d+\.?\d*)\s+(-?\d+\.?\d*)\)', wkt, re.IGNORECASE)
-    if multipolygon_match:
-        # This is complex; for now, return with note
-        # In practice, mesh transformation would need proper 3D rotation
-        return wkt
-
-    # General case: try to find and rotate coordinate pairs
-    # This handles cases like "SRID=4326;POINT(1 2)"
-    srid_match = re.match(r'(SRID=\d+;)?', wkt, re.IGNORECASE)
-    clean_wkt = re.sub(r'SRID=\d+;?', '', wkt, re.IGNORECASE) if srid_match else wkt
-
-    # Try to find all number pairs and rotate them
-    # This is a best-effort approach for common patterns
-    result = re.sub(
-        r'(-?\d+\.?\d*)\s+(-?\d+\.?\d*)',
-        lambda m: f"({float(m.group(1)) * cos_a - float(m.group(2)) * sin_a} {float(m.group(1)) * sin_a + float(m.group(2)) * cos_a})",
-        clean_wkt
-    )
-    # Re-add SRID if present
-    if srid_match:
-        result = f"SRID={re.search(r'SRID=\d+', wkt).group()};{result}" if re.search(r'SRID=\d+', wkt) else result
-    return result
+    return lambda wkt: _transform_wkt(wkt, transform_point)
 
 
 def validate_srid(srid):
@@ -284,20 +267,7 @@ def create_schema(conn, schema, srid, drop, from_srid=0):
     conn.commit()
     cursor.close()
 
-    # Create transform function for coordinate transformation
-    transform = get_transform_function(from_srid, srid, rotation_angle=0)
-
-    # Create the target schema if it does not exist
-    cursor = conn.cursor()
-    cursor.execute(
-        sql.SQL("CREATE SCHEMA IF NOT EXISTS {schema}").format(
-            schema=sql.Identifier(schema)
-        )
-    )
-    conn.commit()
-    cursor.close()
-
-    # Create tables with transform applied
+    # Create the output tables
     cursor = conn.cursor()
     try:
         if drop:
@@ -474,8 +444,6 @@ def create_schema(conn, schema, srid, drop, from_srid=0):
     finally:
         cursor.close()
 
-    return transform
-
 
 def _insert_row(conn, schema, table, columns, values, wkt, srid, transform):
     """
@@ -516,8 +484,8 @@ def insert_site(conn, schema, srid, global_id, name, asset_tag=None, wkt=None, t
         conn,
         schema=schema,
         table="ifc_site",
-        columns=["global_id", "name", "asset_tag"],
-        values=[global_id, name, asset_tag],
+        columns=["global_id", "name"],
+        values=[global_id, name],
         wkt=wkt,
         srid=srid,
         transform=transform,
@@ -594,8 +562,8 @@ def insert_facility_assets(conn, schema, srid, global_id, ifc_type, name, elemen
         conn,
         schema=schema,
         table="facility_assets",
-        columns=["global_id", "ifc_type", "name", "element_type", "room_global_id", "floor_area", "orientation_angle", "asset_tag", "maintenance_schedule", "geom"],
-        values=[global_id, ifc_type, name, element_type, room_global_id, floor_area, orientation_angle, asset_tag, maintenance_schedule, geom_wkt],
+        columns=["global_id", "ifc_type", "name", "element_type", "room_global_id", "floor_area", "orientation_angle", "asset_tag", "maintenance_schedule"],
+        values=[global_id, ifc_type, name, element_type, room_global_id, floor_area, orientation_angle, asset_tag, maintenance_schedule],
         wkt=geom_wkt,
         srid=srid,
         transform=transform,

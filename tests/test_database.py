@@ -4,6 +4,9 @@ Unit tests for ifc2postgis database module.
 Tests the PostgreSQL connection handling, table creation, and row insertion logic.
 """
 
+import sys
+import types
+
 import pytest
 
 from unittest.mock import MagicMock, patch
@@ -15,7 +18,9 @@ from ifc2postgis.database import (
     insert_building,
     insert_storey,
     insert_space,
+    insert_facility_assets,
     _insert_row,
+    _apply_rotation,
     get_transform_function,
 )
 
@@ -312,3 +317,99 @@ def test_bulk_insert_empty_does_nothing():
 
     bulk_insert(mock_conn, "public", "ifc_mesh", ["global_id"], [], 4326)
     mock_conn.cursor.assert_not_called()
+
+
+def test_apply_rotation_multipoint_z():
+    """Rotating MULTIPOINT Z keeps every vertex and the Z values."""
+    wkt = "MULTIPOINT Z ((1 0 3), (0 2 5))"
+    assert _apply_rotation(wkt, 90) == "MULTIPOINT Z ((0 1 3), (-2 0 5))"
+
+
+def test_apply_rotation_multipolygon_z_and_ewkt():
+    """Rotation preserves polygon structure and strips any SRID prefix."""
+    wkt = "SRID=4326;MULTIPOLYGON Z (((1 0 2, 0 1 2, 0 0 2, 1 0 2)))"
+    assert _apply_rotation(wkt, 90) == (
+        "MULTIPOLYGON Z (((0 1 2, -1 0 2, 0 0 2, 0 1 2)))"
+    )
+
+
+def test_get_transform_function_identity():
+    """Local or matching SRIDs with no rotation keep WKT untouched."""
+    wkt = "MULTIPOINT Z ((1 2 3))"
+    assert get_transform_function(0, 4326)(wkt) == wkt
+    assert get_transform_function(4326, 4326)(wkt) == wkt
+
+
+def test_get_transform_function_reprojects_all_3d_vertices():
+    """CRS transformation and rotation apply to every WKT vertex."""
+    fake_transformer = MagicMock()
+    fake_transformer.transform.side_effect = lambda x, y: (x + 100, y + 200)
+    fake_pyproj = types.ModuleType("pyproj")
+    fake_pyproj.Transformer = MagicMock()
+    fake_pyproj.Transformer.from_crs.return_value = fake_transformer
+
+    with patch.dict(sys.modules, {"pyproj": fake_pyproj}):
+        transform = get_transform_function(4326, 3857, rotation_angle=90)
+        result = transform("MULTIPOINT Z ((1 0 3), (0 2 5))")
+
+    assert result == "MULTIPOINT Z ((100 201 3), (98 200 5))"
+    assert len(fake_transformer.transform.call_args_list) == 2
+    first_x, first_y = fake_transformer.transform.call_args_list[0][0]
+    second_x, second_y = fake_transformer.transform.call_args_list[1][0]
+    assert first_x == pytest.approx(0.0)
+    assert first_y == pytest.approx(1.0)
+    assert second_x == pytest.approx(-2.0)
+    assert second_y == pytest.approx(0.0)
+
+
+def test_get_transform_function_requires_pyproj_for_crs_change():
+    """Differing non-zero SRIDs fail loudly when pyproj is unavailable."""
+    with patch.dict(sys.modules, {"pyproj": None}):
+        with pytest.raises(RuntimeError, match="pyproj"):
+            get_transform_function(4326, 3857)
+
+
+def test_insert_site_columns_match_schema():
+    """insert_site must not reference columns absent from ifc_site."""
+    mock_conn = MagicMock()
+    mock_cursor = MagicMock()
+    mock_conn.cursor.return_value = mock_cursor
+
+    insert_site(
+        conn=mock_conn,
+        schema="public",
+        srid=4326,
+        global_id="SITE001",
+        name="Test Site",
+        wkt="MULTIPOINT Z ((0 0 0))",
+    )
+
+    statement = str(mock_cursor.execute.call_args[0][0])
+    assert "asset_tag" not in statement
+
+
+def test_insert_facility_assets_columns_match_schema():
+    """insert_facility_assets must add geom only through ST_GeomFromText."""
+    mock_conn = MagicMock()
+    mock_cursor = MagicMock()
+    mock_conn.cursor.return_value = mock_cursor
+
+    insert_facility_assets(
+        conn=mock_conn,
+        schema="public",
+        srid=4326,
+        global_id="ASSET001",
+        ifc_type="IfcDoor",
+        name="Door",
+        element_type="Door",
+        room_global_id="SPACE001",
+        floor_area=None,
+        orientation_angle=0.0,
+        asset_tag="D-1",
+        maintenance_schedule=None,
+        geom_wkt="POINT Z (0 0 0)",
+    )
+
+    statement = str(mock_cursor.execute.call_args[0][0])
+    assert "Identifier('geom')" not in statement
+    assert "ST_GeomFromText(%s, %s)" in statement
