@@ -31,6 +31,7 @@ from .database import (
     bulk_insert,
     get_transform_function,
 )
+from .space_types import infer_space_room_type, resolve_room_overrides
 from .transform import RigidTransform
 
 
@@ -255,7 +256,16 @@ POINTCLOUD_TABLE = (
 )
 
 
-def _spatial_row(product, points_wkt, room_type=None, asset_tag=None):
+def _spatial_row(
+    product,
+    points_wkt,
+    room_type=None,
+    asset_tag=None,
+    room_overrides=None,
+    default_room_type=None,
+    is_corridor=False,
+    auto_detect=True,
+):
     """
     Build ``(table, columns, values)`` for one spatial-hierarchy element,
     or None when the element has no GlobalId.
@@ -288,8 +298,15 @@ def _spatial_row(product, points_wkt, room_type=None, asset_tag=None):
             points_wkt,
         ]
     elif ifc_type in ("IfcSpace", "IfcCorridor"):
-        effective_room_type = room_type or getattr(product, "RoomType", None) or ""
-        effective_asset_tag = asset_tag or getattr(product, "AssetTag", None) or ""
+        override = resolve_room_overrides(product, room_overrides) or room_type
+        effective_room_type = infer_space_room_type(
+            product,
+            room_override=override,
+            default_room_type=default_room_type,
+            is_corridor=is_corridor,
+            auto_detect=auto_detect,
+        )
+        effective_asset_tag = getattr(product, "AssetTag", None) or asset_tag or ""
         values = [
             global_id,
             product.Name or "",
@@ -351,7 +368,8 @@ class _RowBuffer:
 
 def process_ifc(file_path, db_url, srid, schema, drop_tables, transform=None,
                 room_type=None, asset_tag=None, is_corridor=False, source_srid=0,
-                geo_transform=None):
+                geo_transform=None, room_overrides=None, default_room_type=None,
+                auto_detect=True):
     """
     Read the IFC file, extract the spatial hierarchy and per-element
     geometry, and write rows to PostGIS.
@@ -369,9 +387,17 @@ def process_ifc(file_path, db_url, srid, schema, drop_tables, transform=None,
     :class:`~ifc2postgis.transform.RigidTransform` instance or its dict form.
 
     Additional parameters for facility management:
-        room_type: room classification (office, conference, restroom, etc.)
-        asset_tag: asset tracking identifier
-        is_corridor: if True, the model is a corridor (mapped to ifc_space table)
+        room_type: optional legacy room classification override applied to all
+            spaces; leave as None to preserve per-space IFC classifications.
+        asset_tag: fallback asset tag for spaces without their own IFC AssetTag.
+        is_corridor: legacy fallback classification when no IFC room type or
+            keyword matches; never overwrites detected space types.
+        room_overrides: mapping of IFC GlobalId or space label to room type,
+            used for per-space overrides chosen in the review table.
+        default_room_type: fallback room type for unmatched spaces, or the
+            uniform room type when ``auto_detect`` is False.
+        auto_detect: when True, infer each space's room type from IFC
+            attributes and Name/LongName/ObjectType keywords.
 
     Parameters:
         file_path: path to the input IFC file.
@@ -381,9 +407,9 @@ def process_ifc(file_path, db_url, srid, schema, drop_tables, transform=None,
         drop_tables: if True, drop and recreate the tables first.
         transform: function that takes WKT string and returns transformed WKT.
             When omitted, one is built from ``source_srid`` and ``srid``.
-        room_type: room classification string.
-        asset_tag: asset tracking identifier string.
-        is_corridor: if True, room_type defaults to "Corridor".
+        room_type: optional legacy room classification override.
+        asset_tag: fallback asset tracking identifier string.
+        is_corridor: legacy corridor fallback for unmatched spaces.
         source_srid: SRID of the source IFC coordinates. Used only when no
             explicit ``transform`` or ``geo_transform`` is supplied.
         geo_transform: rigid transform applied to source vertices.
@@ -397,8 +423,6 @@ def process_ifc(file_path, db_url, srid, schema, drop_tables, transform=None,
         effective_source_srid = source_srid
         if transform is None:
             transform = get_transform_function(from_srid=source_srid, to_srid=srid)
-
-    effective_room_type = "Corridor" if is_corridor else room_type
 
     ifc_file = ifcopenshell.open(file_path)
     settings = build_geometry_settings()
@@ -458,8 +482,12 @@ def process_ifc(file_path, db_url, srid, schema, drop_tables, transform=None,
                             spatial = _spatial_row(
                                 product,
                                 points_wkt,
-                                room_type=effective_room_type,
+                                room_type=room_type,
                                 asset_tag=asset_tag,
+                                room_overrides=room_overrides,
+                                default_room_type=default_room_type,
+                                is_corridor=is_corridor,
+                                auto_detect=auto_detect,
                             )
                             if spatial is not None:
                                 buffer.add(*spatial)
@@ -500,8 +528,12 @@ def process_ifc(file_path, db_url, srid, schema, drop_tables, transform=None,
                 spatial = _spatial_row(
                     product,
                     None,
-                    room_type=effective_room_type,
+                    room_type=room_type,
                     asset_tag=asset_tag,
+                    room_overrides=room_overrides,
+                    default_room_type=default_room_type,
+                    is_corridor=is_corridor,
+                    auto_detect=auto_detect,
                 )
                 if spatial is not None:
                     buffer.add(*spatial)

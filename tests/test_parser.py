@@ -16,6 +16,13 @@ from ifc2postgis.parser import (
     verts_to_multipoint_wkt,
     verts_faces_to_multipolygon_wkt,
     element_geometry,
+    _spatial_row,
+)
+from ifc2postgis.space_types import (
+    match_room_type,
+    infer_space_room_type,
+    resolve_room_overrides,
+    scan_ifc_spaces,
 )
 
 
@@ -211,3 +218,100 @@ def test_element_geometry_no_representation():
     elem = model.create_entity("IfcWall", GlobalId="WALL001", Name="Test Wall")
     result = element_geometry(elem, None)
     assert result == {"mesh": None, "points": None}
+
+
+class _FakeSpace:
+    def __init__(self, name=None, long_name=None, object_type=None,
+                 room_type=None, asset_tag=None, global_id="SPACE1"):
+        self.Name = name
+        self.LongName = long_name
+        self.ObjectType = object_type
+        self.RoomType = room_type
+        self.AssetTag = asset_tag
+        self.GlobalId = global_id
+
+    def is_a(self):
+        return "IfcSpace"
+
+
+@pytest.mark.parametrize("label,category", [
+    ("WC - Male", "Restroom"),
+    ("Main Corridor", "Corridor"),
+    ("Lecture Hall A", "Classroom"),
+    ("Room Office 101", "Office"),
+    ("Boardroom", "Conference"),
+    ("Main Lobby", "Lobby"),
+    ("Server Closet", "Storage"),
+    ("Main Hall", "Hall"),
+    ("Room 101", None),
+])
+def test_match_room_type_keywords(label, category):
+    assert match_room_type(label) == category
+
+
+def test_infer_space_room_type_prefers_ifc_room_type_over_keywords():
+    space = _FakeSpace(name="Main Corridor", room_type="Laboratory")
+    assert infer_space_room_type(space) == "Laboratory"
+
+
+def test_infer_space_room_type_fallback_and_override():
+    space = _FakeSpace(name="Room 101")
+    assert infer_space_room_type(space) == "Other"
+    assert infer_space_room_type(space, default_room_type="Unclassified") == "Unclassified"
+    assert infer_space_room_type(space, is_corridor=True) == "Corridor"
+    assert infer_space_room_type(space, room_override="Office", default_room_type="Other") == "Office"
+    assert infer_space_room_type(space, default_room_type="Lobby", auto_detect=False) == "Lobby"
+
+
+def test_resolve_room_overrides_by_global_id_and_label():
+    space = _FakeSpace(name="WC - Male", global_id="SPACE1")
+    assert resolve_room_overrides(space, {"SPACE1": "Staff Restroom"}) == "Staff Restroom"
+    assert resolve_room_overrides(space, {"wc - male": "Restroom"}) == "Restroom"
+    assert resolve_room_overrides(space, {"Other Room": "Office"}) is None
+
+
+def test_spatial_row_preserves_per_space_metadata():
+    space = _FakeSpace(
+        name="WC - Male", room_type=None, asset_tag="IFC-TAG-1", global_id="SPACE1"
+    )
+    other = _FakeSpace(name="Room 101", asset_tag=None, global_id="SPACE2")
+    first = _spatial_row(space, "MULTIPOINT Z ((0 0 0))")
+    second = _spatial_row(other, "MULTIPOINT Z ((1 1 1))", asset_tag="BLDG-TAG")
+
+    assert first[2][4] == "Restroom"
+    assert first[2][5] == "IFC-TAG-1"
+    assert second[2][4] == "Other"
+    assert second[2][5] == "BLDG-TAG"
+
+
+def test_spatial_row_respects_review_overrides_without_global_stamp():
+    space = _FakeSpace(name="Room 101", global_id="SPACE1")
+    row = _spatial_row(
+        space,
+        "MULTIPOINT Z ((0 0 0))",
+        room_type=None,
+        room_overrides={"Room 101": "Office"},
+        default_room_type="Unclassified",
+    )
+    assert row[2][4] == "Office"
+
+
+def test_scan_ifc_spaces_deduplicates_labels(tmp_path):
+    model = ifcopenshell.file(schema="IFC4")
+    model.create_entity(
+        "IfcSpace", GlobalId="SPACE1", Name="WC - Male", ObjectType="IfcSpace"
+    )
+    model.create_entity(
+        "IfcSpace", GlobalId="SPACE2", Name="WC - Male", ObjectType="IfcSpace"
+    )
+    model.create_entity(
+        "IfcSpace", GlobalId="SPACE3", Name="Main Corridor", ObjectType="IfcSpace"
+    )
+    path = tmp_path / "model.ifc"
+    model.write(str(path))
+
+    mappings = scan_ifc_spaces(str(path))
+    assert mappings == [
+        {"label": "Main Corridor", "room_type": "Corridor"},
+        {"label": "WC - Male", "room_type": "Restroom"},
+    ]
