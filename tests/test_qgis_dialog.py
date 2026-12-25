@@ -6,6 +6,8 @@ import sys
 import types
 from unittest.mock import patch
 
+import ifcopenshell
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 PLUGIN_DIR = ROOT / "ifc2postgis_qgis" / "ifc2postgis"
 
@@ -361,14 +363,19 @@ def test_geo_rotate_tool_uses_map_point_and_wraps_angle():
         tool.canvasReleaseEvent(None)
 
 
+def _load_zoning():
+    spec = importlib.util.spec_from_file_location(
+        "ifc2postgis_zoning_test", PLUGIN_DIR / "zoning.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def test_analyze_spaces_raises_on_missing_file():
     stubs = _qgis_stubs()
     with patch.dict(sys.modules, stubs):
-        spec = importlib.util.spec_from_file_location(
-            "ifc2postgis_zoning_test", PLUGIN_DIR / "zoning.py"
-        )
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
+        module = _load_zoning()
         try:
             module.analyze_spaces(str(ROOT / "does_not_exist.ifc"))
         except RuntimeError as exc:
@@ -376,6 +383,32 @@ def test_analyze_spaces_raises_on_missing_file():
         else:
             raise AssertionError("Expected RuntimeError")
         assert stubs["qgis.PyQt.QtWidgets"].QMessageBox.calls == []
+
+
+def test_analyze_spaces_infers_room_types_and_unique_mappings(tmp_path):
+    model = ifcopenshell.file(schema="IFC4")
+    model.create_entity("IfcSpace", GlobalId="SPACE1", Name="WC - Male")
+    model.create_entity("IfcSpace", GlobalId="SPACE2", Name="WC - Male")
+    model.create_entity("IfcSpace", GlobalId="SPACE3", Name="Main Corridor")
+    model.create_entity("IfcSpace", GlobalId="SPACE4", Name="Room 101")
+    path = tmp_path / "model.ifc"
+    model.write(str(path))
+
+    results = _load_zoning().analyze_spaces(
+        str(path), default_room_type="Unclassified"
+    )
+    assert results["room_stats"]["total_spaces"] == 4
+    assert results["room_stats"]["by_type"] == {
+        "Restroom": 2,
+        "Corridor": 1,
+        "Unclassified": 1,
+    }
+    assert results["room_stats"]["by_name"]["WC - Male"] == 2
+    assert results["space_mappings"] == [
+        {"label": "Main Corridor", "room_type": "Corridor"},
+        {"label": "Room 101", "room_type": "Unclassified"},
+        {"label": "WC - Male", "room_type": "Restroom"},
+    ]
 
 
 def test_run_conversion_runs_worker_and_reports_failure():
