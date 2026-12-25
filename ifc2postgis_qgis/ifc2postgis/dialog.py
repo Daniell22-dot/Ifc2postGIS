@@ -904,6 +904,26 @@ class Ifc2postgisDialog(QDialog):
         if self.conversion_worker is not None and self.conversion_worker.isRunning():
             return
 
+        transform_json = {
+            "mode": "user_georeference" if geo_transform is not None else "direct",
+            "local_coordinates": bool(self.local_crs_checkbox.isChecked()),
+            "source_srid": source_srid,
+            "target_srid": srid,
+            "classification_mode": "auto" if auto_detect else "override",
+            "import_tag": asset_tag,
+            "user_transform": (
+                {
+                    "dx": geo_transform.dx,
+                    "dy": geo_transform.dy,
+                    "dz": geo_transform.dz,
+                    "rotation": geo_transform.rotation,
+                    "scale": geo_transform.scale,
+                    "pivot": list(geo_transform.pivot),
+                }
+                if geo_transform is not None
+                else None
+            ),
+        }
         kwargs = {
             "file_path": ifc_file,
             "db_url": db_url,
@@ -918,6 +938,7 @@ class Ifc2postgisDialog(QDialog):
             "default_room_type": default_room_type,
             "auto_detect": auto_detect,
             "geo_transform": geo_transform,
+            "transform_json": transform_json,
         }
         self.status_label.setText(u"Converting IFC model...")
         self._set_conversion_running(True)

@@ -6,6 +6,15 @@
 - **QGIS dialog**: Replaced the building-wide `Room Type`, `Asset Tag`, and `Is Corridor` controls with an optional `Building / Import Tag` and a collapsible-style `Space Classification` group containing `Auto-detect room types from IFC`, a `Default room type if unknown` dropdown, and a `Scan Rooms` review table (`IFC Space Name` -> editable `Mapped Room Type`). Scanning runs automatically when an IFC file is selected.
 - **Zoning**: `analyze_spaces` now reports per-space inferred room types, unique label mappings for the review table, and room-type statistics consistent with PostGIS output.
 
+## Version 0.2.3 (unreleased)
+
+- **Semantic persistence**: parser now stores psets, materials, classifications, placement, CRS provenance (`source_crs`, `target_srid`, `transform_json`) in enriched `ifc_space`, `ifc_mesh`, `ifc_pointcloud` columns plus new `ifc_elements`, `facility_assets`, `ifc_rel_space_boundary`, `ifc_element_relation`, and `ifc_import_metadata` tables (via `database.py` migration and `bulk_insert_records`).
+- **Georeferencing provenance**: dialog `run_conversion` passes a `transform_json` record capturing CRS mode (`direct` / `user_georeference`), source/target SRID, classification mode, import tag, and optional user `RigidTransform` values (`dx`, `dy`, `dz`, `rotation`, `scale`, `pivot`) into `process_ifc`, enabling downstream CRS reprojection and audit.
+- **Relationships**: new `ifc_rel_space_boundary` and `ifc_element_relation` tables populated from IFC aggregate and void/fill relations; `extract_element_relations` and `extract_space_boundaries` helpers in `semantics.py`.
+- **Docs/schema.md**: Updated table definitions to include the new semantic columns (`room_type`, `asset_tag`, `properties`, `material`, `object_type`, `tag`, `room_global_id`, `parent_global_id`, `classification_code`, `is_room_type_override`) and eleven total tables.
+- **Tests**: `tests/test_semantics.py` (73 tests) validates `extract_semantics`, `find_storey_global_id`, `extract_element_relations_and_space_boundaries`, and the full `process_ifc` persistence pipeline with mocked PostgreSQL, including CRS map conversion, pset/material/classification preservation, and space‑boundary / relation extraction.
+- **QGIS dialog**: Updated `tests/test_qgis_dialog.py` and `tests/test_qgis_plugin.py` to assert the new `transform_json` fields and `process_ifc` signature addition `"transform_json"`.
+
 ## Version 0.2.1 (unreleased)
 
 ### Core (ifc2postgis/database.py)

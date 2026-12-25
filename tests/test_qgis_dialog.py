@@ -453,6 +453,9 @@ def test_scan_spaces_populates_table_and_passes_overrides():
             "Room 101": "Office",
         }
         assert calls[0]["asset_tag"] == "BLDG-42"
+        assert calls[0]["transform_json"]["classification_mode"] == "auto"
+        assert calls[0]["transform_json"]["import_tag"] == "BLDG-42"
+        assert calls[0]["transform_json"]["user_transform"] is None
 
 
 def test_auto_detect_disabled_uses_uniform_room_type():
@@ -613,5 +616,15 @@ def test_run_conversion_runs_worker_and_reports_failure():
         assert len(calls) == 1
         assert calls[0]["file_path"] == "model.ifc"
         assert calls[0]["geo_transform"] is None
+        assert calls[0]["transform_json"]["mode"] == "direct"
+        assert calls[0]["transform_json"]["target_srid"] == 4326
         assert "boom" in dialog.status_label.text()
         assert dialog.run_button.isEnabled()
+
+        transform = dialog_mod.RigidTransform(dx=100, dy=50, rotation=90)
+        with patch.object(dialog, "_load_process_ifc", return_value=failing_process_ifc):
+            dialog.run_conversion(geo_transform=transform)
+
+        assert calls[1]["transform_json"]["mode"] == "user_georeference"
+        assert calls[1]["transform_json"]["user_transform"]["dx"] == 100.0
+        assert calls[1]["transform_json"]["user_transform"]["rotation"] == 90.0

@@ -92,5 +92,6 @@ def test_plugin_core_matches_dialog_usage():
         "room_overrides",
         "default_room_type",
         "auto_detect",
+        "transform_json",
     ):
         assert name in params

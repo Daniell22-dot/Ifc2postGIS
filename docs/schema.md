@@ -1,12 +1,13 @@
 # Database schema
 
-The converter creates eight tables in the target schema: six populated output
-tables plus `facility_assets` and `ifc_elements`, which are prepared but not
-populated by the current converter. The hierarchy tables use
-`geometry(MultiPointZ, SRID)` so they can hold three-dimensional coordinates;
-`ifc_mesh` uses `geometry(MultiPolygonZ, SRID)` and `ifc_pointcloud` uses
-`geometry(MultiPointZ, SRID)`. The default SRID is 4326. Pass 0 on the command
-line to store unprojected local coordinates.
+The converter creates eleven tables in the target schema: eight populated output
+tables (`ifc_site`, `ifc_building`, `ifc_storey`, `ifc_space`, `ifc_mesh`,
+`ifc_pointcloud`, `ifc_elements`, `facility_assets`) plus `ifc_rel_space_boundary`,
+`ifc_element_relation`, and `ifc_import_metadata` for IFC relationships and
+provenance. The hierarchy tables use `geometry(MultiPointZ, SRID)` so they can
+hold three-dimensional coordinates; `ifc_mesh` uses `geometry(MultiPolygonZ, SRID)`
+and `ifc_pointcloud` uses `geometry(MultiPointZ, SRID)`. The default SRID is 4326.
+Pass 0 on the command line to store unprojected local coordinates.
 
 ## Tables
 
@@ -57,8 +58,15 @@ Stores spaces and links them to their parent storey.
 | name             | TEXT                      | Space name                     |
 | long_name        | TEXT                      | Space long name                |
 | storey_global_id | TEXT                      | GlobalId of parent storey      |
-| room_type        | TEXT                      | Room classification            |
+| parent_global_id | TEXT                      | GlobalId of aggregating parent |
+| object_type      | TEXT                      | IFC `ObjectType`               |
+| description      | TEXT                      | IFC `Description`              |
+| classification_code | TEXT                   | Primary IFC classification code |
+| room_type        | TEXT                      | Resolved room classification   |
+| raw_room_type    | TEXT                      | Original IFC `RoomType`        |
+| is_room_type_override | BOOLEAN               | True if set by user override   |
 | asset_tag        | TEXT                      | Asset tracking identifier      |
+| properties       | JSONB                     | IFC psets, quantities, materials, classifications, placement |
 | geom             | geometry(MultiPointZ, SRID) | 3D geometry, may be null       |
 
 ### ifc_mesh
@@ -75,6 +83,11 @@ in the 3D map view.
 | ifc_type         | TEXT                          | IFC entity type, e.g. IfcWall |
 | name             | TEXT                          | Element name                  |
 | storey_global_id | TEXT                          | GlobalId of spatial container |
+| material         | TEXT                          | Primary IFC material name     |
+| object_type      | TEXT                          | IFC `ObjectType`              |
+| tag              | TEXT                          | IFC `Tag`                     |
+| room_global_id   | TEXT                          | GlobalId of containing space  |
+| properties       | JSONB                         | IFC psets, quantities, materials, classifications, placement |
 | geom             | geometry(MultiPolygonZ, SRID) | Triangulated surface mesh     |
 
 ### ifc_pointcloud
@@ -88,6 +101,11 @@ Stores the vertex cloud of every geometry-bearing IFC product.
 | ifc_type         | TEXT                       | IFC entity type, e.g. IfcWall |
 | name             | TEXT                       | Element name                  |
 | storey_global_id | TEXT                       | GlobalId of spatial container |
+| material         | TEXT                       | Primary IFC material name     |
+| object_type      | TEXT                       | IFC `ObjectType`              |
+| tag              | TEXT                       | IFC `Tag`                     |
+| room_global_id   | TEXT                       | GlobalId of containing space  |
+| properties       | JSONB                      | IFC psets, quantities, materials, classifications, placement |
 | geom             | geometry(MultiPointZ, SRID)| Deduplicated element vertices |
 
 ## Relationships
