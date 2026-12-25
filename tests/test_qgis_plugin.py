@@ -89,5 +89,8 @@ def test_plugin_core_matches_dialog_usage():
         "asset_tag",
         "is_corridor",
         "geo_transform",
+        "room_overrides",
+        "default_room_type",
+        "auto_detect",
     ):
         assert name in params

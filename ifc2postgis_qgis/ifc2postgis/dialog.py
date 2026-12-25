@@ -28,9 +28,12 @@ from qgis.PyQt.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
     QTextEdit,
     QVBoxLayout,
 )
+from .core.space_types import DEFAULT_ROOM_TYPE, ROOM_TYPE_CHOICES
 from .core.transform import RigidTransform
 from .zoning import analyze_spaces
 
@@ -143,11 +146,15 @@ class Ifc2postgisDialog(QDialog):
         self.ifc_file_input = QLineEdit()
         self.ifc_file_button = QPushButton(u"Browse...")
         self.ifc_file_button.clicked.connect(self.select_ifc_file)
+        self.scan_button = QPushButton(u"Scan Rooms")
+        self.scan_button.clicked.connect(self.scan_spaces)
+        self.scan_button.setEnabled(False)
 
         file_layout = QHBoxLayout()
         file_layout.addWidget(self.ifc_file_label)
         file_layout.addWidget(self.ifc_file_input)
         file_layout.addWidget(self.ifc_file_button)
+        file_layout.addWidget(self.scan_button)
         layout.addLayout(file_layout)
 
         self.db_url_label = QLabel(u"PostgreSQL Connection URL:")
@@ -168,32 +175,15 @@ class Ifc2postgisDialog(QDialog):
         schema_layout.addWidget(self.schema_input)
         layout.addLayout(schema_layout)
 
-        self.room_type_label = QLabel(u"Room Type:")
-        self.room_type_combo = QComboBox()
-        self.room_type_combo.addItems([
-            u"Office", u"Conference", u"Restroom", u"Corridor", u"Lobby",
-            u"Storage", u"Hall", u"Classroom", u"Other"
-        ])
-        room_type_layout = QHBoxLayout()
-        room_type_layout.addWidget(self.room_type_label)
-        room_type_layout.addWidget(self.room_type_combo)
-        layout.addLayout(room_type_layout)
-
-        self.asset_tag_label = QLabel(u"Asset Tag:")
-        self.asset_tag_input = QLineEdit()
-        asset_tag_layout = QHBoxLayout()
-        asset_tag_layout.addWidget(self.asset_tag_label)
-        asset_tag_layout.addWidget(self.asset_tag_input)
-        layout.addLayout(asset_tag_layout)
-
-        self.corridor_label = QLabel(u"Is Corridor:")
-        self.corridor_checkbox = QCheckBox(u"Yes")
-        self.corridor_checkbox.setChecked(False)
-        self.corridor_checkbox.toggled.connect(self.update_corridor_state)
-        corridor_layout = QHBoxLayout()
-        corridor_layout.addWidget(self.corridor_label)
-        corridor_layout.addWidget(self.corridor_checkbox)
-        layout.addLayout(corridor_layout)
+        self.import_tag_label = QLabel(u"Building / Import Tag (optional):")
+        self.import_tag_input = QLineEdit()
+        self.import_tag_input.setPlaceholderText(
+            u"Fallback tag for spaces without an IFC AssetTag"
+        )
+        import_tag_layout = QHBoxLayout()
+        import_tag_layout.addWidget(self.import_tag_label)
+        import_tag_layout.addWidget(self.import_tag_input)
+        layout.addLayout(import_tag_layout)
 
         self.crs_label = QLabel(u"Coordinate Reference System (CRS):")
         self.crs_widget = QgsProjectionSelectionWidget()
@@ -208,6 +198,43 @@ class Ifc2postgisDialog(QDialog):
         self.local_crs_checkbox.setChecked(False)
         self.local_crs_checkbox.toggled.connect(self.update_crs_widget)
         layout.addWidget(self.local_crs_checkbox)
+
+        self.space_group_box = QGroupBox(u"Space Classification")
+        space_layout = QVBoxLayout()
+
+        self.auto_detect_checkbox = QCheckBox(
+            u"Auto-detect room types from IFC (Name / LongName / ObjectType)"
+        )
+        self.auto_detect_checkbox.setChecked(True)
+        self.auto_detect_checkbox.toggled.connect(
+            self.update_space_classification_state
+        )
+        space_layout.addWidget(self.auto_detect_checkbox)
+
+        default_layout = QHBoxLayout()
+        self.default_room_type_label = QLabel(u"Default room type if unknown:")
+        self.default_room_type_combo = QComboBox()
+        self.default_room_type_combo.addItems(list(ROOM_TYPE_CHOICES))
+        self.default_room_type_combo.setCurrentText(DEFAULT_ROOM_TYPE)
+        default_layout.addWidget(self.default_room_type_label)
+        default_layout.addWidget(self.default_room_type_combo)
+        space_layout.addLayout(default_layout)
+
+        self.space_map_label = QLabel(
+            u"Scan an IFC file to review space classifications."
+        )
+        space_layout.addWidget(self.space_map_label)
+
+        self.space_table = QTableWidget(0, 2)
+        self.space_table.setHorizontalHeaderLabels(
+            [u"IFC Space Name", u"Mapped Room Type"]
+        )
+        self.space_table.setColumnWidth(0, 320)
+        self.space_table.setColumnWidth(1, 180)
+        space_layout.addWidget(self.space_table)
+
+        self.space_group_box.setLayout(space_layout)
+        layout.addWidget(self.space_group_box)
 
         self.drop_checkbox = QCheckBox(u"Drop existing tables")
         self.drop_checkbox.setChecked(False)
@@ -693,10 +720,95 @@ class Ifc2postgisDialog(QDialog):
             label = u"EPSG:{0}".format(self.crs_widget.crs().postgisSrid())
         self.crs_info_label.setText(u"Current CRS: {0}".format(label))
 
-    def update_corridor_state(self, checked):
-        self.room_type_combo.setDisabled(bool(checked))
+    def update_space_classification_state(self, checked):
+        self.scan_button.setEnabled(
+            bool(checked) and bool(self.ifc_file_input.text().strip())
+        )
+        self.space_table.setEnabled(bool(checked))
+        self.default_room_type_label.setText(
+            u"Default room type if unknown:" if checked
+            else u"Room type for all spaces:"
+        )
         if checked:
-            self.room_type_combo.setCurrentText(u"Corridor")
+            row_count = self.space_table.rowCount()
+            self.space_map_label.setText(
+                u"{0} unique IFC spaces ready to review.".format(row_count)
+                if row_count
+                else u"Scan an IFC file to review space classifications."
+            )
+        else:
+            self.space_map_label.setText(
+                u"Auto-detect disabled; all spaces use the selected room type."
+            )
+
+    def scan_spaces(self, notify_on_error=False):
+        """Read unique IfcSpace labels and auto-map their room types."""
+        ifc_file = self.ifc_file_input.text().strip()
+        if not ifc_file:
+            if notify_on_error:
+                QMessageBox.warning(
+                    self, u"Scan Rooms", u"Please select an IFC file first."
+                )
+            return
+
+        self.scan_button.setEnabled(self.auto_detect_checkbox.isChecked())
+        default_type = (
+            self.default_room_type_combo.currentText().strip() or DEFAULT_ROOM_TYPE
+        )
+        try:
+            results = analyze_spaces(ifc_file, default_room_type=default_type)
+        except Exception as exc:
+            message = u"Could not scan spaces: {0}".format(str(exc))
+            self.space_map_label.setText(message)
+            if notify_on_error:
+                QMessageBox.warning(self, u"Scan Rooms", message)
+            return
+
+        self._populate_space_table(results.get("space_mappings", []))
+
+    def _populate_space_table(self, mappings):
+        self.space_table.setRowCount(0)
+        self.space_table.setRowCount(len(mappings))
+        for row, entry in enumerate(mappings):
+            label = entry.get("label") or u"Unnamed"
+            room_type = entry.get("room_type") or DEFAULT_ROOM_TYPE
+
+            name_item = QTableWidgetItem(label)
+            name_item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+            self.space_table.setItem(row, 0, name_item)
+
+            combo = QComboBox()
+            choices = list(ROOM_TYPE_CHOICES)
+            if room_type not in choices:
+                choices.append(room_type)
+            combo.addItems(choices)
+            combo.setCurrentText(room_type)
+            self.space_table.setCellWidget(row, 1, combo)
+
+        if mappings:
+            self.space_map_label.setText(
+                u"{0} unique IFC spaces found. Review or override their room "
+                u"types before converting.".format(len(mappings))
+            )
+        else:
+            self.space_map_label.setText(
+                u"No IfcSpace elements found in the selected IFC file."
+            )
+
+    def _collect_room_overrides(self):
+        if not self.auto_detect_checkbox.isChecked():
+            return {}
+        overrides = {}
+        for row in range(self.space_table.rowCount()):
+            item = self.space_table.item(row, 0)
+            combo = self.space_table.cellWidget(row, 1)
+            if item is None or combo is None:
+                continue
+            label = item.text().strip()
+            room_type = combo.currentText().strip()
+            if label and room_type:
+                overrides[label] = room_type
+        return overrides
 
     def _set_conversion_running(self, running):
         self.run_button.setEnabled(not running)
@@ -715,6 +827,8 @@ class Ifc2postgisDialog(QDialog):
         if file_path:
             self.ifc_file_input.setText(file_path)
             self.clear_georeferencing()
+            self.scan_button.setEnabled(self.auto_detect_checkbox.isChecked())
+            self.scan_spaces()
 
     def _load_process_ifc(self):
         """Return the converter bundled with the plugin.
@@ -766,9 +880,12 @@ class Ifc2postgisDialog(QDialog):
                 )
                 return
 
-        room_type = self.room_type_combo.currentText()
-        asset_tag = self.asset_tag_input.text().strip()
-        is_corridor = self.corridor_checkbox.isChecked()
+        auto_detect = self.auto_detect_checkbox.isChecked()
+        default_room_type = (
+            self.default_room_type_combo.currentText().strip() or DEFAULT_ROOM_TYPE
+        )
+        room_overrides = self._collect_room_overrides()
+        asset_tag = self.import_tag_input.text().strip()
 
         try:
             process_ifc = self._load_process_ifc()
@@ -794,9 +911,12 @@ class Ifc2postgisDialog(QDialog):
             "schema": schema,
             "drop_tables": self.drop_checkbox.isChecked() or force_drop,
             "source_srid": source_srid,
-            "room_type": room_type,
+            "room_type": None,
             "asset_tag": asset_tag,
-            "is_corridor": is_corridor,
+            "is_corridor": False,
+            "room_overrides": room_overrides,
+            "default_room_type": default_room_type,
+            "auto_detect": auto_detect,
             "geo_transform": geo_transform,
         }
         self.status_label.setText(u"Converting IFC model...")
@@ -846,7 +966,7 @@ class Ifc2postgisDialog(QDialog):
                     u"---------------------",
                     u"Total spaces analyzed: {0}".format(total),
                     u"",
-                    u"Spaces by IFC name:",
+                    u"Spaces by room type:",
                 ]
                 for label, count in sorted(
                     stats["by_type"].items(), key=lambda item: (-item[1], item[0])

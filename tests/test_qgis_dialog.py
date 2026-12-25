@@ -166,6 +166,68 @@ class _Widget:
         return 1
 
 
+class _TableItem:
+    def __init__(self, text=""):
+        self.text_value = text
+        self.flags_value = 0
+
+    def setText(self, value):
+        self.text_value = value
+
+    def text(self):
+        return self.text_value
+
+    def setFlags(self, flags):
+        self.flags_value = flags
+
+    def flags(self):
+        return self.flags_value
+
+
+class _TableWidget(_Widget):
+    def __init__(self, rows=0, columns=0, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.row_count = rows
+        self.column_count = columns
+        self.rows = {}
+        self.headers = []
+        self.column_widths = {}
+
+    def setHorizontalHeaderLabels(self, labels):
+        self.headers = list(labels)
+
+    def setColumnWidth(self, column, width):
+        self.column_widths[column] = width
+
+    def setRowCount(self, count):
+        self.row_count = count
+        if count == 0:
+            self.rows.clear()
+        else:
+            self.rows = {
+                key: value for key, value in self.rows.items()
+                if key[0] < count
+            }
+
+    def rowCount(self):
+        return self.row_count
+
+    def columnCount(self):
+        return self.column_count
+
+    def setItem(self, row, column, item):
+        self.rows[(row, column)] = item
+
+    def item(self, row, column):
+        return self.rows.get((row, column))
+
+    def setCellWidget(self, row, column, widget):
+        self.rows[(row, column)] = widget
+
+    def cellWidget(self, row, column):
+        return self.rows.get((row, column))
+
+
 def _qgis_stubs():
     class _Thread:
         def __init__(self, parent=None):
@@ -244,6 +306,13 @@ def _qgis_stubs():
         Yes = 16384
         No = 65536
 
+    class _FileDialog(_Widget):
+        selected_path = ""
+
+        @classmethod
+        def getOpenFileName(cls, *args, **kwargs):
+            return cls.selected_path, ""
+
     qgis = types.ModuleType("qgis")
     core = types.ModuleType("qgis.core")
     gui = types.ModuleType("qgis.gui")
@@ -261,16 +330,21 @@ def _qgis_stubs():
     core.QgsVectorLayer = _Widget
     gui.QgsMapToolEmitPoint = _MapTool
     gui.QgsProjectionSelectionWidget = _Widget
-    qtcore.Qt = types.SimpleNamespace(AlignTop=1)
+    qtcore.Qt = types.SimpleNamespace(
+        AlignTop=1, ItemIsEnabled=2, ItemIsSelectable=4, ItemIsEditable=8
+    )
     qtcore.QThread = _Thread
     qtcore.pyqtSignal = lambda *args: _Signal()
     for name in (
         "QCheckBox", "QComboBox", "QDialog", "QDialogButtonBox",
-        "QDoubleSpinBox", "QFileDialog", "QGroupBox", "QHBoxLayout",
+        "QDoubleSpinBox", "QGroupBox", "QHBoxLayout",
         "QLabel", "QLineEdit", "QMessageBox", "QPushButton", "QTextEdit",
         "QVBoxLayout",
     ):
         setattr(qtwidgets, name, _MessageBox if name == "QMessageBox" else _Widget)
+    qtwidgets.QFileDialog = _FileDialog
+    qtwidgets.QTableWidget = _TableWidget
+    qtwidgets.QTableWidgetItem = _TableItem
 
     qgis.core = core
     qgis.gui = gui
@@ -303,25 +377,127 @@ def _load_dialog():
     return module
 
 
-def test_setup_ui_connects_corridor_slot():
+def _make_dialog(dialog_mod):
+    iface = types.SimpleNamespace(
+        mapCanvas=lambda: None,
+        messageBar=lambda: types.SimpleNamespace(
+            pushWarning=lambda *a: None, pushCritical=lambda *a: None
+        ),
+    )
+    return dialog_mod.Ifc2postgisDialog(iface)
+
+
+def test_setup_ui_space_classification_defaults():
     stubs = _qgis_stubs()
     with patch.dict(sys.modules, stubs):
         dialog_mod = _load_dialog()
-        iface = types.SimpleNamespace(
-            mapCanvas=lambda: None,
-            messageBar=lambda: types.SimpleNamespace(
-                pushWarning=lambda *a: None, pushCritical=lambda *a: None
-            ),
-        )
-        dialog = dialog_mod.Ifc2postgisDialog(iface)
-        dialog.corridor_checkbox.setChecked(True)
-        assert dialog.room_type_combo.currentText() == "Corridor"
-        assert not dialog.room_type_combo.isEnabled()
+        dialog = _make_dialog(dialog_mod)
+        assert dialog.auto_detect_checkbox.isChecked()
+        assert dialog.default_room_type_combo.currentText() == "Other"
+        assert not dialog.scan_button.isEnabled()
+        assert dialog.space_table.columnCount() == 2
+        assert dialog.space_table.headers == [
+            "IFC Space Name", "Mapped Room Type"
+        ]
+        assert dialog.import_tag_input.text() == ""
         assert dialog.crs_info_label.text() == "Current CRS: EPSG:4326"
 
         dialog.local_crs_checkbox.setChecked(True)
         assert not dialog.crs_widget.isEnabled()
         assert dialog.crs_info_label.text() == "Current CRS: Local (SRID 0)"
+
+
+def test_scan_spaces_populates_table_and_passes_overrides():
+    stubs = _qgis_stubs()
+    with patch.dict(sys.modules, stubs):
+        dialog_mod = _load_dialog()
+        dialog = _make_dialog(dialog_mod)
+        dialog.ifc_file_input.setText("model.ifc")
+        dialog.db_url_input.setText("postgresql://user:pass@localhost:5432/db")
+        dialog.import_tag_input.setText("BLDG-42")
+        dialog.default_room_type_combo.setCurrentText("Unclassified")
+
+        mappings = [
+            {"label": "WC - Male", "room_type": "Restroom"},
+            {"label": "Room 101", "room_type": "Other"},
+        ]
+        with patch.object(
+            dialog_mod, "analyze_spaces", return_value={"space_mappings": mappings}
+        ) as analyze:
+            dialog.scan_spaces(notify_on_error=True)
+        assert analyze.call_args.kwargs["default_room_type"] == "Unclassified"
+        assert dialog.scan_button.isEnabled()
+        assert dialog.space_table.rowCount() == 2
+        assert dialog.space_table.item(0, 0).text() == "WC - Male"
+        assert dialog.space_table.cellWidget(0, 1).currentText() == "Restroom"
+        assert dialog.space_table.item(1, 0).text() == "Room 101"
+
+        dialog.space_table.cellWidget(1, 1).setCurrentText("Office")
+
+        calls = []
+
+        def failing_process_ifc(**kwargs):
+            calls.append(kwargs)
+            raise ValueError("boom")
+
+        with patch.object(dialog, "_load_process_ifc", return_value=failing_process_ifc):
+            dialog.run_conversion()
+
+        assert len(calls) == 1
+        assert calls[0]["room_type"] is None
+        assert calls[0]["is_corridor"] is False
+        assert calls[0]["auto_detect"] is True
+        assert calls[0]["default_room_type"] == "Unclassified"
+        assert calls[0]["room_overrides"] == {
+            "WC - Male": "Restroom",
+            "Room 101": "Office",
+        }
+        assert calls[0]["asset_tag"] == "BLDG-42"
+
+
+def test_auto_detect_disabled_uses_uniform_room_type():
+    stubs = _qgis_stubs()
+    with patch.dict(sys.modules, stubs):
+        dialog_mod = _load_dialog()
+        dialog = _make_dialog(dialog_mod)
+        dialog.auto_detect_checkbox.setChecked(False)
+        assert not dialog.scan_button.isEnabled()
+        assert not dialog.space_table.isEnabled()
+        assert dialog.default_room_type_label.text() == "Room type for all spaces:"
+
+        dialog.ifc_file_input.setText("model.ifc")
+        dialog.db_url_input.setText("postgresql://user:pass@localhost:5432/db")
+        dialog.default_room_type_combo.setCurrentText("Lobby")
+        calls = []
+        with patch.object(
+            dialog, "_load_process_ifc",
+            return_value=lambda **kwargs: calls.append(kwargs),
+        ):
+            dialog.run_conversion()
+
+        assert calls[0]["auto_detect"] is False
+        assert calls[0]["room_overrides"] == {}
+        assert calls[0]["default_room_type"] == "Lobby"
+
+
+def test_select_ifc_file_scans_spaces():
+    stubs = _qgis_stubs()
+    with patch.dict(sys.modules, stubs):
+        dialog_mod = _load_dialog()
+        dialog = _make_dialog(dialog_mod)
+        stubs["qgis.PyQt.QtWidgets"].QFileDialog.selected_path = "chosen.ifc"
+        with patch.object(
+            dialog_mod, "analyze_spaces",
+            return_value={"space_mappings": [
+                {"label": "Main Corridor", "room_type": "Corridor"}
+            ]},
+        ) as analyze:
+            dialog.select_ifc_file()
+
+        assert analyze.call_args.args[0] == "chosen.ifc"
+        assert dialog.scan_button.isEnabled()
+        assert dialog.space_table.rowCount() == 1
+        assert dialog.space_table.cellWidget(0, 1).currentText() == "Corridor"
 
 
 def test_geo_map_point_transforms_canvas_crs_to_preview_crs():

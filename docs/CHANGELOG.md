@@ -1,5 +1,11 @@
 # ifc2postgis Change Log
 
+## Version 0.2.2 (unreleased)
+
+- **Per-space room classification**: Added `space_types.py` (synced across canonical package, plugin core, and installer) with keyword detection for washrooms/restrooms, corridors, offices, classrooms/lectures, conference/meeting rooms, lobbies, and storage/utilities. `process_ifc` now resolves each `IfcSpace` independently from its IFC `RoomType`, `Name` / `LongName` / `ObjectType`, an optional per-space override map, and a fallback room type; existing IFC `AssetTag` values are no longer overwritten.
+- **QGIS dialog**: Replaced the building-wide `Room Type`, `Asset Tag`, and `Is Corridor` controls with an optional `Building / Import Tag` and a collapsible-style `Space Classification` group containing `Auto-detect room types from IFC`, a `Default room type if unknown` dropdown, and a `Scan Rooms` review table (`IFC Space Name` -> editable `Mapped Room Type`). Scanning runs automatically when an IFC file is selected.
+- **Zoning**: `analyze_spaces` now reports per-space inferred room types, unique label mappings for the review table, and room-type statistics consistent with PostGIS output.
+
 ## Version 0.2.1 (unreleased)
 
 ### Core (ifc2postgis/database.py)
