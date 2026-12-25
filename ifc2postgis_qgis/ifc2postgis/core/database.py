@@ -9,10 +9,14 @@ correct SRID.
 Output tables:
 
 * ``ifc_site``, ``ifc_building``, ``ifc_storey``, ``ifc_space`` -- spatial
-  hierarchy with ``MULTIPOINT Z`` vertex-cloud outlines.
+  hierarchy with ``MULTIPOINT Z`` vertex-cloud outlines and IFC semantics.
 * ``ifc_mesh`` -- per-element triangulated surfaces (``MULTIPOLYGON Z``)
-  used as the 3D model in QGIS.
+  used as the 3D model in QGIS, enriched with material/tag/properties.
 * ``ifc_pointcloud`` -- per-element vertex clouds (``MULTIPOINT Z``).
+* ``ifc_elements``, ``facility_assets`` -- element semantics and facility
+  assets derived from IFC property sets, materials, and classifications.
+* ``ifc_rel_space_boundary``, ``ifc_element_relation``, ``ifc_import_metadata``
+  -- IFC relationships, space boundaries, and georeferencing provenance.
 
 Security:
 - All SQL uses psycopg2.sql for safe composition (sql.Identifier, sql.Placeholder, sql.Literal)
@@ -30,6 +34,23 @@ import psycopg2
 from psycopg2 import sql
 from psycopg2.extras import execute_values
 
+
+SPACE_SEMANTIC_COLUMNS = (
+    "parent_global_id",
+    "object_type",
+    "description",
+    "classification_code",
+    "raw_room_type",
+    "is_room_type_override",
+    "properties",
+)
+GEOMETRY_SEMANTIC_COLUMNS = (
+    "material",
+    "object_type",
+    "tag",
+    "room_global_id",
+    "properties",
+)
 
 _NUMBER = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
 _TRIPLE = re.compile(r"({0})\s+({0})\s+({0})".format(_NUMBER), re.IGNORECASE)
@@ -272,6 +293,10 @@ def create_schema(conn, schema, srid, drop, from_srid=0):
     try:
         if drop:
             for table in (
+                "ifc_import_metadata",
+                "ifc_element_relation",
+                "ifc_rel_space_boundary",
+                "facility_assets",
                 "ifc_elements",
                 "ifc_pointcloud",
                 "ifc_mesh",
@@ -330,7 +355,8 @@ def create_schema(conn, schema, srid, drop, from_srid=0):
             ).format(schema=sql.Identifier(schema), srid=sql.Literal(srid))
         )
 
-        # Enhanced with facility management fields: room_type, asset_tag
+        # Spatial spaces preserve both the normalized room_type and the raw
+        # IFC semantics so nothing is flattened during import.
         cursor.execute(
             sql.SQL(
                 """
@@ -340,8 +366,15 @@ def create_schema(conn, schema, srid, drop, from_srid=0):
                     name TEXT,
                     long_name TEXT,
                     storey_global_id TEXT,
+                    parent_global_id TEXT,
                     room_type TEXT,
                     asset_tag TEXT,
+                    object_type TEXT,
+                    description TEXT,
+                    classification_code TEXT,
+                    raw_room_type TEXT,
+                    is_room_type_override BOOLEAN,
+                    properties JSONB,
                     geom public.geometry(MultiPointZ, {srid})
                 )
                 """
@@ -358,6 +391,11 @@ def create_schema(conn, schema, srid, drop, from_srid=0):
                     ifc_type TEXT,
                     name TEXT,
                     storey_global_id TEXT,
+                    material TEXT,
+                    object_type TEXT,
+                    tag TEXT,
+                    room_global_id TEXT,
+                    properties JSONB,
                     geom public.geometry(MultiPolygonZ, {srid})
                 )
                 """
@@ -374,6 +412,11 @@ def create_schema(conn, schema, srid, drop, from_srid=0):
                     ifc_type TEXT,
                     name TEXT,
                     storey_global_id TEXT,
+                    material TEXT,
+                    object_type TEXT,
+                    tag TEXT,
+                    room_global_id TEXT,
+                    properties JSONB,
                     geom public.geometry(MultiPointZ, {srid})
                 )
                 """
@@ -427,11 +470,96 @@ def create_schema(conn, schema, srid, drop, from_srid=0):
             ).format(schema=sql.Identifier(schema), srid=sql.Literal(srid))
         )
 
+        cursor.execute(
+            sql.SQL(
+                """
+                CREATE TABLE IF NOT EXISTS {schema}.ifc_rel_space_boundary (
+                    id SERIAL PRIMARY KEY,
+                    global_id TEXT UNIQUE NOT NULL,
+                    relating_space_global_id TEXT,
+                    related_element_global_id TEXT,
+                    boundary_type TEXT,
+                    description TEXT,
+                    inner_boundary BOOLEAN,
+                    properties JSONB
+                )
+                """
+            ).format(schema=sql.Identifier(schema))
+        )
+
+        cursor.execute(
+            sql.SQL(
+                """
+                CREATE TABLE IF NOT EXISTS {schema}.ifc_element_relation (
+                    id SERIAL PRIMARY KEY,
+                    global_id TEXT UNIQUE NOT NULL,
+                    relation_type TEXT,
+                    relating_global_id TEXT,
+                    related_global_id TEXT,
+                    properties JSONB
+                )
+                """
+            ).format(schema=sql.Identifier(schema))
+        )
+
+        cursor.execute(
+            sql.SQL(
+                """
+                CREATE TABLE IF NOT EXISTS {schema}.ifc_import_metadata (
+                    id SERIAL PRIMARY KEY,
+                    key TEXT UNIQUE NOT NULL,
+                    value JSONB
+                )
+                """
+            ).format(schema=sql.Identifier(schema))
+        )
+
+        # Migrate existing installations in place so added semantics never
+        # break QGIS layer loading or incremental re-imports.
+        for table, column, definition in (
+            ("ifc_space", "parent_global_id", "TEXT"),
+            ("ifc_space", "object_type", "TEXT"),
+            ("ifc_space", "description", "TEXT"),
+            ("ifc_space", "classification_code", "TEXT"),
+            ("ifc_space", "raw_room_type", "TEXT"),
+            ("ifc_space", "is_room_type_override", "BOOLEAN"),
+            ("ifc_space", "properties", "JSONB"),
+            ("ifc_mesh", "material", "TEXT"),
+            ("ifc_mesh", "object_type", "TEXT"),
+            ("ifc_mesh", "tag", "TEXT"),
+            ("ifc_mesh", "room_global_id", "TEXT"),
+            ("ifc_mesh", "properties", "JSONB"),
+            ("ifc_pointcloud", "material", "TEXT"),
+            ("ifc_pointcloud", "object_type", "TEXT"),
+            ("ifc_pointcloud", "tag", "TEXT"),
+            ("ifc_pointcloud", "room_global_id", "TEXT"),
+            ("ifc_pointcloud", "properties", "JSONB"),
+        ):
+            cursor.execute(
+                sql.SQL(
+                    "ALTER TABLE {schema}.{table} ADD COLUMN IF NOT EXISTS "
+                    "{column} {definition}"
+                ).format(
+                    schema=sql.Identifier(schema),
+                    table=sql.Identifier(table),
+                    column=sql.Identifier(column),
+                    definition=sql.SQL(definition),
+                )
+            )
+
         for index_statement in (
             "CREATE INDEX IF NOT EXISTS ifc_elements_type_idx ON {schema}.ifc_elements (element_type)",
             "CREATE INDEX IF NOT EXISTS ifc_elements_storey_idx ON {schema}.ifc_elements (storey_global_id)",
             "CREATE INDEX IF NOT EXISTS ifc_elements_room_idx ON {schema}.ifc_elements (room_global_id)",
             "CREATE INDEX IF NOT EXISTS ifc_elements_geom_idx ON {schema}.ifc_elements USING GIST (geom)",
+            "CREATE INDEX IF NOT EXISTS ifc_elements_material_idx ON {schema}.ifc_elements (material)",
+            "CREATE INDEX IF NOT EXISTS ifc_mesh_material_idx ON {schema}.ifc_mesh (material)",
+            "CREATE INDEX IF NOT EXISTS ifc_mesh_room_idx ON {schema}.ifc_mesh (room_global_id)",
+            "CREATE INDEX IF NOT EXISTS ifc_space_room_type_idx ON {schema}.ifc_space (room_type)",
+            "CREATE INDEX IF NOT EXISTS ifc_space_storey_idx ON {schema}.ifc_space (storey_global_id)",
+            "CREATE INDEX IF NOT EXISTS ifc_boundary_space_idx ON {schema}.ifc_rel_space_boundary (relating_space_global_id)",
+            "CREATE INDEX IF NOT EXISTS ifc_boundary_element_idx ON {schema}.ifc_rel_space_boundary (related_element_global_id)",
+            "CREATE INDEX IF NOT EXISTS ifc_element_relation_type_idx ON {schema}.ifc_element_relation (relation_type)",
         ):
             cursor.execute(
                 sql.SQL(index_statement).format(schema=sql.Identifier(schema))
@@ -518,39 +646,70 @@ def insert_storey(conn, schema, srid, global_id, name, elevation, building_globa
     )
 
 
-def insert_space(conn, schema, srid, global_id, name, long_name, storey_global_id, room_type=None, asset_tag=None, wkt=None, transform=lambda w: w):
+def insert_space(conn, schema, srid, global_id, name, long_name, storey_global_id,
+                 room_type=None, asset_tag=None, wkt=None, transform=lambda w: w,
+                 parent_global_id=None, object_type=None, description=None,
+                 classification_code=None, raw_room_type=None,
+                 is_room_type_override=None, properties=None):
     _insert_row(
         conn,
         schema=schema,
         table="ifc_space",
-        columns=["global_id", "name", "long_name", "storey_global_id", "room_type", "asset_tag"],
-        values=[global_id, name, long_name, storey_global_id, room_type, asset_tag],
+        columns=[
+            "global_id", "name", "long_name", "storey_global_id",
+            "parent_global_id", "room_type", "asset_tag", "object_type",
+            "description", "classification_code", "raw_room_type",
+            "is_room_type_override", "properties",
+        ],
+        values=[
+            global_id, name, long_name, storey_global_id, parent_global_id,
+            room_type, asset_tag, object_type, description,
+            classification_code, raw_room_type, is_room_type_override,
+            properties,
+        ],
         wkt=wkt,
         srid=srid,
         transform=transform,
     )
 
 
-def insert_mesh(conn, schema, srid, global_id, ifc_type, name, storey_global_id, wkt, transform=lambda w: w):
+def insert_mesh(conn, schema, srid, global_id, ifc_type, name, storey_global_id,
+                wkt, transform=lambda w: w, material=None, object_type=None,
+                tag=None, room_global_id=None, properties=None):
     _insert_row(
         conn,
         schema=schema,
         table="ifc_mesh",
-        columns=["global_id", "ifc_type", "name", "storey_global_id"],
-        values=[global_id, ifc_type, name, storey_global_id],
+        columns=[
+            "global_id", "ifc_type", "name", "storey_global_id",
+            "material", "object_type", "tag", "room_global_id", "properties",
+        ],
+        values=[
+            global_id, ifc_type, name, storey_global_id, material,
+            object_type, tag, room_global_id, properties,
+        ],
         wkt=wkt,
         srid=srid,
         transform=transform,
     )
 
 
-def insert_pointcloud(conn, schema, srid, global_id, ifc_type, name, storey_global_id, wkt, transform=lambda w: w):
+def insert_pointcloud(conn, schema, srid, global_id, ifc_type, name,
+                      storey_global_id, wkt, transform=lambda w: w,
+                      material=None, object_type=None, tag=None,
+                      room_global_id=None, properties=None):
     _insert_row(
         conn,
         schema=schema,
         table="ifc_pointcloud",
-        columns=["global_id", "ifc_type", "name", "storey_global_id"],
-        values=[global_id, ifc_type, name, storey_global_id],
+        columns=[
+            "global_id", "ifc_type", "name", "storey_global_id",
+            "material", "object_type", "tag", "room_global_id", "properties",
+        ],
+        values=[
+            global_id, ifc_type, name, storey_global_id, material,
+            object_type, tag, room_global_id, properties,
+        ],
         wkt=wkt,
         srid=srid,
         transform=transform,
@@ -619,6 +778,35 @@ def bulk_insert(conn, schema, table, columns, rows, srid, page_size=100):
                 cursor,
                 query,
                 chunk,
+                template=template,
+                page_size=page_size,
+            )
+    finally:
+        cursor.close()
+
+
+def bulk_insert_records(conn, schema, table, columns, rows, conflict_column="global_id", page_size=100):
+    """Insert batches of non-geometry rows (relations, boundaries, metadata)."""
+    if not rows:
+        return
+
+    schema = validate_schema(schema)
+    columns = list(columns)
+    cursor = conn.cursor()
+    try:
+        query = "INSERT INTO {0}.{1} ({2}) VALUES %s " \
+            "ON CONFLICT ({3}) DO NOTHING".format(
+                _quote_ident(schema),
+                _quote_ident(table),
+                ", ".join(_quote_ident(c) for c in columns),
+                _quote_ident(conflict_column),
+            )
+        template = "({0})".format(", ".join(["%s"] * len(columns)))
+        for start in range(0, len(rows), page_size):
+            execute_values(
+                cursor,
+                query,
+                rows[start:start + page_size],
                 template=template,
                 page_size=page_size,
             )
