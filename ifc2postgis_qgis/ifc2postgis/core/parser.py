@@ -26,10 +26,22 @@ import ifcopenshell.util.element
 from psycopg2.extras import Json
 
 from .database import (
+    GEOMETRY_SEMANTIC_COLUMNS,
+    SPACE_SEMANTIC_COLUMNS,
+    bulk_insert,
+    bulk_insert_records,
     connect,
     create_schema,
-    bulk_insert,
     get_transform_function,
+)
+from .semantics import (
+    extract_element_relations,
+    extract_metadata,
+    extract_semantics,
+    extract_space_boundaries,
+    find_host_global_id,
+    find_space_global_id,
+    find_storey_global_id,
 )
 from .space_types import infer_space_room_type, resolve_room_overrides
 from .transform import RigidTransform
@@ -231,6 +243,14 @@ def find_container_global_id(element):
     return find_parent_global_id(element)
 
 
+def _type_in_schema(ifc_file, ifc_type):
+    try:
+        ifc_file.by_type(ifc_type)
+        return True
+    except RuntimeError:
+        return False
+
+
 def _geometry_thread_count():
     """Return a sensible thread count for the geometry iterator."""
     try:
@@ -239,6 +259,13 @@ def _geometry_thread_count():
         return 4
 
 
+SPACE_COLUMNS = [
+    "global_id", "name", "long_name", "storey_global_id", "room_type", "asset_tag"
+] + list(SPACE_SEMANTIC_COLUMNS)
+GEOMETRY_COLUMNS = [
+    "global_id", "ifc_type", "name", "storey_global_id"
+] + list(GEOMETRY_SEMANTIC_COLUMNS)
+
 SPATIAL_TABLES = {
     "IfcSite": ("ifc_site", ["global_id", "name"]),
     "IfcBuilding": ("ifc_building", ["global_id", "name", "site_global_id"]),
@@ -246,14 +273,94 @@ SPATIAL_TABLES = {
         "ifc_storey",
         ["global_id", "name", "elevation", "building_global_id"],
     ),
-    "IfcSpace": ("ifc_space", ["global_id", "name", "long_name", "storey_global_id", "room_type", "asset_tag"]),
-    "IfcCorridor": ("ifc_space", ["global_id", "name", "long_name", "storey_global_id", "room_type", "asset_tag"]),
+    "IfcSpace": ("ifc_space", SPACE_COLUMNS),
+    "IfcCorridor": ("ifc_space", SPACE_COLUMNS),
 }
-MESH_TABLE = ("ifc_mesh", ["global_id", "ifc_type", "name", "storey_global_id"])
-POINTCLOUD_TABLE = (
-    "ifc_pointcloud",
-    ["global_id", "ifc_type", "name", "storey_global_id"],
+MESH_TABLE = ("ifc_mesh", GEOMETRY_COLUMNS)
+POINTCLOUD_TABLE = ("ifc_pointcloud", GEOMETRY_COLUMNS)
+ELEMENTS_TABLE = (
+    "ifc_elements",
+    [
+        "global_id", "ifc_type", "element_type", "name", "description", "tag",
+        "object_type", "storey_global_id", "room_global_id", "host_global_id",
+        "asset_tag", "material", "floor_area", "orientation_angle", "properties",
+    ],
 )
+FACILITY_ASSETS_TABLE = (
+    "facility_assets",
+    [
+        "global_id", "ifc_type", "name", "element_type", "room_global_id",
+        "floor_area", "orientation_angle", "asset_tag", "maintenance_schedule",
+    ],
+)
+ASSET_IFC_TYPES = frozenset(
+    (
+        "IfcDoor", "IfcWindow", "IfcTransportElement", "IfcStair",
+        "IfcStairFlight", "IfcFurniture", "IfcFurnishingElement",
+        "IfcFlowTerminal", "IfcFlowController", "IfcDistributionElement",
+    )
+)
+BOUNDARY_COLUMNS = [
+    "global_id", "relating_space_global_id", "related_element_global_id",
+    "boundary_type", "description", "inner_boundary", "properties",
+]
+RELATION_COLUMNS = [
+    "global_id", "relation_type", "relating_global_id", "related_global_id",
+    "properties",
+]
+
+
+def _centroid_wkt(verts, transform=None):
+    """Return a ``POINT Z`` centroid for a flat vertex buffer, or None."""
+    if not verts:
+        return None
+    count = len(verts) // 3
+    if count == 0:
+        return None
+    xs = verts[0::3]
+    ys = verts[1::3]
+    zs = verts[2::3]
+    x, y, z = sum(xs) / count, sum(ys) / count, sum(zs) / count
+    if transform is not None:
+        x, y, z = transform.apply(x, y, z)
+    return "POINT Z ({0} {1} {2})".format(_fmt(x), _fmt(y), _fmt(z))
+
+
+def _geometry_semantic_values(product, semantics):
+    sem = semantics or {}
+    return (
+        sem.get("material"),
+        sem.get("object_type"),
+        sem.get("tag"),
+        find_space_global_id(product),
+        Json(sem.get("properties") or {}),
+    )
+
+
+def _element_row(product, semantics, centroid_wkt, asset_tag=None):
+    sem = semantics or {}
+    return (
+        ELEMENTS_TABLE[0],
+        ELEMENTS_TABLE[1],
+        (
+            getattr(product, "GlobalId", None),
+            product.is_a(),
+            sem.get("element_type"),
+            getattr(product, "Name", None),
+            sem.get("description"),
+            sem.get("tag"),
+            sem.get("object_type"),
+            find_storey_global_id(product),
+            find_space_global_id(product),
+            find_host_global_id(product),
+            getattr(product, "AssetTag", None) or asset_tag or None,
+            sem.get("material"),
+            sem.get("floor_area"),
+            sem.get("orientation_angle"),
+            Json(sem.get("properties") or {}),
+            centroid_wkt,
+        ),
+    )
 
 
 def _spatial_row(
@@ -265,6 +372,7 @@ def _spatial_row(
     default_room_type=None,
     is_corridor=False,
     auto_detect=True,
+    semantics=None,
 ):
     """
     Build ``(table, columns, values)`` for one spatial-hierarchy element,
@@ -307,13 +415,21 @@ def _spatial_row(
             auto_detect=auto_detect,
         )
         effective_asset_tag = getattr(product, "AssetTag", None) or asset_tag or ""
+        sem = semantics or {}
         values = [
             global_id,
             product.Name or "",
             getattr(product, "LongName", "") or "",
-            find_parent_global_id(product),
+            find_storey_global_id(product),
             effective_room_type,
             effective_asset_tag,
+            find_parent_global_id(product),
+            sem.get("object_type"),
+            sem.get("description"),
+            sem.get("classification_code"),
+            getattr(product, "RoomType", None),
+            bool(override),
+            Json(sem.get("properties") or {}),
             points_wkt,
         ]
     else:
@@ -369,7 +485,7 @@ class _RowBuffer:
 def process_ifc(file_path, db_url, srid, schema, drop_tables, transform=None,
                 room_type=None, asset_tag=None, is_corridor=False, source_srid=0,
                 geo_transform=None, room_overrides=None, default_room_type=None,
-                auto_detect=True):
+                auto_detect=True, transform_json=None):
     """
     Read the IFC file, extract the spatial hierarchy and per-element
     geometry, and write rows to PostGIS.
@@ -398,6 +514,9 @@ def process_ifc(file_path, db_url, srid, schema, drop_tables, transform=None,
             uniform room type when ``auto_detect`` is False.
         auto_detect: when True, infer each space's room type from IFC
             attributes and Name/LongName/ObjectType keywords.
+        transform_json: optional georeferencing provenance recorded in
+            ``ifc_import_metadata`` alongside ``source_crs`` and
+            ``IfcMapConversion`` data.
 
     Parameters:
         file_path: path to the input IFC file.
@@ -428,12 +547,27 @@ def process_ifc(file_path, db_url, srid, schema, drop_tables, transform=None,
     settings = build_geometry_settings()
     conn = connect(db_url)
 
-    spatial_types = (
-        "IfcSite",
-        "IfcBuilding",
-        "IfcBuildingStorey",
-        "IfcSpace",
-        "IfcCorridor",
+    products = {
+        product.GlobalId: product
+        for product in ifc_file.by_type("IfcProduct")
+        if getattr(product, "GlobalId", None)
+    }
+    semantics_by_gid = {
+        gid: extract_semantics(product, ifc_file)
+        for gid, product in products.items()
+    }
+    centroids = {}
+
+    spatial_types = tuple(
+        ifc_type
+        for ifc_type in (
+            "IfcSite",
+            "IfcBuilding",
+            "IfcBuildingStorey",
+            "IfcSpace",
+            "IfcCorridor",
+        )
+        if _type_in_schema(ifc_file, ifc_type)
     )
     seen_spatial = set()
 
@@ -471,10 +605,14 @@ def process_ifc(file_path, db_url, srid, schema, drop_tables, transform=None,
                         mesh_wkt = verts_faces_to_multipolygon_wkt(
                             verts, faces, transform=geo_transform
                         )
+                        centroids[product.GlobalId] = _centroid_wkt(
+                            verts, transform=geo_transform
+                        )
 
                         ifc_type = product.is_a()
                         global_id = product.GlobalId
                         name = getattr(product, "Name", "") or ""
+                        semantics = semantics_by_gid.get(global_id)
 
                         # Spatial hierarchy tables use the vertex cloud.
                         if ifc_type in spatial_types:
@@ -488,17 +626,17 @@ def process_ifc(file_path, db_url, srid, schema, drop_tables, transform=None,
                                 default_room_type=default_room_type,
                                 is_corridor=is_corridor,
                                 auto_detect=auto_detect,
+                                semantics=semantics,
                             )
                             if spatial is not None:
                                 buffer.add(*spatial)
 
-                        storey_global_id = find_container_global_id(product)
                         element_values = (
                             global_id,
                             ifc_type,
                             name,
-                            storey_global_id,
-                        )
+                            find_storey_global_id(product),
+                        ) + _geometry_semantic_values(product, semantics)
 
                         if mesh_wkt is not None:
                             buffer.add(
@@ -534,11 +672,72 @@ def process_ifc(file_path, db_url, srid, schema, drop_tables, transform=None,
                     default_room_type=default_room_type,
                     is_corridor=is_corridor,
                     auto_detect=auto_detect,
+                    semantics=semantics_by_gid.get(global_id),
                 )
                 if spatial is not None:
                     buffer.add(*spatial)
 
+        for gid, product in products.items():
+            semantics = semantics_by_gid.get(gid)
+            centroid = centroids.get(gid)
+            buffer.add(*_element_row(product, semantics, centroid, asset_tag))
+            if product.is_a() in ASSET_IFC_TYPES:
+                buffer.add(
+                    FACILITY_ASSETS_TABLE[0],
+                    FACILITY_ASSETS_TABLE[1],
+                    (
+                        gid,
+                        product.is_a(),
+                        getattr(product, "Name", None),
+                        (semantics or {}).get("element_type"),
+                        find_space_global_id(product),
+                        (semantics or {}).get("floor_area"),
+                        (semantics or {}).get("orientation_angle"),
+                        getattr(product, "AssetTag", None) or asset_tag or None,
+                        (semantics or {}).get("maintenance_schedule"),
+                        centroid,
+                    ),
+                )
+
         buffer.flush()
+        boundary_rows = extract_space_boundaries(ifc_file)
+        relation_rows = extract_element_relations(ifc_file)
+        bulk_insert_records(
+            conn,
+            schema,
+            "ifc_rel_space_boundary",
+            BOUNDARY_COLUMNS,
+            [{col: row.get(col) for col in BOUNDARY_COLUMNS} for row in boundary_rows],
+        )
+        bulk_insert_records(
+            conn,
+            schema,
+            "ifc_element_relation",
+            RELATION_COLUMNS,
+            [{col: row.get(col) for col in RELATION_COLUMNS} for row in relation_rows],
+        )
+        metadata = extract_metadata(
+            ifc_file,
+            srid=srid,
+            source_srid=effective_source_srid,
+            transform_json=transform_json,
+            classification_mode="auto" if auto_detect else "override",
+            import_tag=asset_tag,
+            space_overrides=room_overrides,
+            row_counts={
+                "elements": len(products),
+                "space_boundaries": len(boundary_rows),
+                "relations": len(relation_rows),
+            },
+        )
+        bulk_insert_records(
+            conn,
+            schema,
+            "ifc_import_metadata",
+            ["key", "value"],
+            [{"key": key, "value": Json(value)} for key, value in metadata.items()],
+            conflict_column="key",
+        )
         conn.commit()
     except Exception:
         conn.rollback()

@@ -184,6 +184,20 @@ def extract_semantics(product, ifc_file=None):
     }
 
 
+def _is_a(element, ifc_type):
+    """Safe ``is_a`` check that also tolerates lightweight stand-in objects."""
+    check = getattr(element, "is_a", None)
+    if check is None:
+        return False
+    try:
+        return bool(check(ifc_type))
+    except TypeError:
+        try:
+            return check() == ifc_type
+        except Exception:
+            return False
+
+
 def _container_chain(element):
     """Yield the spatial containment chain from ``element`` upward."""
     import ifcopenshell.util.element
@@ -198,9 +212,17 @@ def _container_chain(element):
             seen.add(global_id)
         yield current
         try:
-            current = ifcopenshell.util.element.get_container(current)
+            nxt = ifcopenshell.util.element.get_container(current)
         except Exception:
-            current = None
+            nxt = None
+        # Spatial elements such as IfcSpace report themselves as their own
+        # container; follow aggregation (IfcRelAggregates) to reach the storey.
+        if nxt is None or getattr(nxt, "GlobalId", None) == global_id:
+            try:
+                nxt = ifcopenshell.util.element.get_aggregate(current)
+            except Exception:
+                nxt = None
+        current = nxt
 
 
 def find_storey_global_id(element):
@@ -210,7 +232,7 @@ def find_storey_global_id(element):
         global_id = getattr(node, "GlobalId", None)
         if global_id and fallback is None:
             fallback = global_id
-        if node.is_a("IfcBuildingStorey"):
+        if _is_a(node, "IfcBuildingStorey"):
             return global_id
     return fallback
 
@@ -218,7 +240,7 @@ def find_storey_global_id(element):
 def find_space_global_id(element):
     """Resolve the containing ``IfcSpace`` via ``IfcRelContainedInSpatialStructure``."""
     for node in _container_chain(element):
-        if node.is_a(("IfcSpace", "IfcCorridor")):
+        if _is_a(node, "IfcSpace") or _is_a(node, "IfcCorridor"):
             return getattr(node, "GlobalId", None)
     return None
 
