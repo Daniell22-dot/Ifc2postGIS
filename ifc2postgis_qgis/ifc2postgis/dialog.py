@@ -758,7 +758,26 @@ class Ifc2postgisDialog(QDialog):
         try:
             results = analyze_spaces(ifc_file, default_room_type=default_type)
         except Exception as exc:
-            message = u"Could not scan spaces: {0}".format(str(exc))
+            parts = [u"{0}: {1}".format(type(exc).__name__, str(exc))]
+            cause = getattr(exc, "__cause__", None) or getattr(exc, "__context__", None)
+            seen = set()
+            while cause is not None and id(cause) not in seen:
+                seen.add(id(cause))
+                missing = getattr(cause, "name", None)
+                parts.append(
+                    u"{0}: {1}{2}".format(
+                        type(cause).__name__,
+                        str(cause),
+                        u" [missing module: {0}]".format(missing)
+                        if missing
+                        else u"",
+                    )
+                )
+                cause = (
+                    getattr(cause, "__cause__", None)
+                    or getattr(cause, "__context__", None)
+                )
+            message = u"Could not scan spaces: {0}".format(u" <- ".join(parts))
             self.space_map_label.setText(message)
             if notify_on_error:
                 QMessageBox.warning(self, u"Scan Rooms", message)
