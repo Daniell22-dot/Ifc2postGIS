@@ -14,5 +14,11 @@ def classFactory(iface):
     :return: Instance of the plugin class.
     :rtype: Ifc2postgisQgisPlugin
     """
+    from .deps import ensure_dependencies
+
+    try:
+        ensure_dependencies(parent=iface.mainWindow())
+    except Exception:
+        pass
     from .plugin import Ifc2postgisQgisPlugin
     return Ifc2postgisQgisPlugin(iface)
