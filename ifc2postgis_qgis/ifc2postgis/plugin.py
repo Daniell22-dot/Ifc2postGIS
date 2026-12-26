@@ -33,6 +33,34 @@ class Ifc2postgisQgisPlugin:
         self.iface.addToolBarIcon(self.action)
         self.actions.append(self.action)
 
+        self.deps_action = QAction(u"&Install/Repair Dependencies", main_window)
+        self.deps_action.setObjectName(u"ifc2postgisDependenciesAction")
+        self.deps_action.triggered.connect(self.install_dependencies)
+        self.iface.addPluginToMenu(u"&BIM Tools", self.deps_action)
+        self.actions.append(self.deps_action)
+
+    def install_dependencies(self):
+        """Reinstall or repair the Python dependencies used by the plugin."""
+        from qgis.PyQt.QtWidgets import QMessageBox
+
+        from .deps import ensure_dependencies
+
+        ok, detail = ensure_dependencies(
+            parent=self.iface.mainWindow(), force=True
+        )
+        if ok:
+            QMessageBox.information(
+                self.iface.mainWindow(),
+                u"ifc2postgis Dependencies",
+                u"All required dependencies are installed and ready.",
+            )
+        else:
+            QMessageBox.warning(
+                self.iface.mainWindow(),
+                u"ifc2postgis Dependencies",
+                detail,
+            )
+
     def unload(self):
         """Removes the plugin menu item and toolbar icon from QGIS."""
         for action in self.actions:
