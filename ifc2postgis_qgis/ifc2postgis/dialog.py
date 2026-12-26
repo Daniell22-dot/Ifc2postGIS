@@ -35,6 +35,7 @@ from qgis.PyQt.QtWidgets import (
 )
 from .core.space_types import DEFAULT_ROOM_TYPE, ROOM_TYPE_CHOICES
 from .core.transform import RigidTransform
+from .deps import ensure_dependencies
 from .zoning import analyze_spaces
 
 
@@ -755,6 +756,11 @@ class Ifc2postgisDialog(QDialog):
         default_type = (
             self.default_room_type_combo.currentText().strip() or DEFAULT_ROOM_TYPE
         )
+        deps_ok, deps_detail = ensure_dependencies(parent=self)
+        if not deps_ok:
+            self.space_map_label.setText(deps_detail)
+            if notify_on_error:
+                QMessageBox.warning(self, u"Scan Rooms", deps_detail)
         try:
             results = analyze_spaces(ifc_file, default_room_type=default_type)
         except Exception as exc:
@@ -906,17 +912,27 @@ class Ifc2postgisDialog(QDialog):
         room_overrides = self._collect_room_overrides()
         asset_tag = self.import_tag_input.text().strip()
 
+        deps_ok, deps_detail = ensure_dependencies(parent=self)
+        if not deps_ok:
+            QMessageBox.critical(
+                self,
+                u"Error",
+                u"Cannot install the IFC converter dependencies: {0}".format(
+                    deps_detail
+                ),
+            )
+            return
+
         try:
             process_ifc = self._load_process_ifc()
         except ImportError as exc:
             QMessageBox.critical(
                 self,
                 u"Error",
-                u"Cannot load the IFC converter: {0}\n\n"
-                u"Install its dependencies from the QGIS Python Console:\n"
-                u"import sys, subprocess; subprocess.check_call([sys.executable, "
-                u"'-m', 'pip', 'install', 'ifcopenshell==0.9.0.post1', "
-                u"'psycopg2-binary', 'pyproj'])".format(str(exc)),
+                u"Cannot load the IFC converter: {0}: {1}\n\n"
+                u"Use BIM Tools > Install/Repair Dependencies to retry.".format(
+                    type(exc).__name__, str(exc)
+                ),
             )
             return
 
